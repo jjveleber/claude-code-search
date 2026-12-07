@@ -61,16 +61,18 @@ jobs:
           export CODE_SEARCH_HOME="$RUNNER_TEMP/csh39"
           bin/code-search --help > /dev/null
           bin/code-search status
-          PYTHONPATH="$PWD" python3 -c 'import engine.usagelog, engine.capture, engine.insights'
+          PYTHONPATH="$PWD" python3 -c 'import engine.usagelog, engine.capture, engine.insights, engine.tune'
           bin/code-search insights > /dev/null
-          # The insights tests need the stdlib side only, so they also run
+          bin/code-search tune --help > /dev/null
+          # The insights and tune tests need the stdlib side only, so they also run
           # on 3.9 (the main test step runs on the venv's interpreter).
           python3 -m venv "$RUNNER_TEMP/venv39"
           "$RUNNER_TEMP/venv39/bin/python" -m pip install -q pytest
           "$RUNNER_TEMP/venv39/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 9)'
           "$RUNNER_TEMP/venv39/bin/python" -m pytest -q -p no:cacheprovider \
             tests/engine/test_insights.py tests/engine/test_health.py \
-            tests/engine/test_insights_contract.py tests/engine/test_episodes.py
+            tests/engine/test_insights_contract.py tests/engine/test_episodes.py \
+            tests/engine/test_tune.py
           # no venv in this home: doctor must report that, not crash
           bin/code-search doctor --json > "$RUNNER_TEMP/doctor39.json" || true
           python3 - "$RUNNER_TEMP/doctor39.json" <<'PYEOF'

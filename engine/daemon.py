@@ -168,7 +168,11 @@ class Daemon:
             if seed_from is not None and seed_from.exists() and not my_idx.exists():
                 clone_index(seed_from, my_idx)
             self._await_model()   # raises if the model failed to load
-            ri.index(use_bm25=bm25)
+            # r.bm25 as resolved here, not the value passed at queue time:
+            # a queued job absorbs later submits for the same repo, and the
+            # run that follows `tune --apply` or `--reset` must build or
+            # remove the corpus as the registry says now
+            ri.index(use_bm25=r.bm25)
             ri.invalidate_caches()
         self.queue.submit(rid, job)
 
@@ -184,7 +188,10 @@ class Daemon:
                 return   # watch was removed (unwatch/prune) while this
                          # debounce flush was in flight — don't resurrect a
                          # RepoIndex and reindex a repo nobody is watching
-        self._queue_index(rid, root, bm25)
+        # r.bm25, not the value bound into the watch when it was created:
+        # `tune --apply` can turn BM25 on later, and the corpus must then
+        # follow every reindex
+        self._queue_index(rid, root, r.bm25)
 
     # ---- commands -------------------------------------------------------
     def cmd_ping(self, req):
@@ -363,7 +370,8 @@ class Daemon:
             results = ri.search(
                 req["query"], n_results=req.get("n_results", 5),
                 all_files=req.get("all_files", False),
-                use_bm25=req.get("use_bm25", False), trace=trace)
+                use_bm25=bool(req.get("use_bm25", False)) or r.bm25 is True,
+                bm25_weight=r.bm25_weight, trace=trace)
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
         self._log_search_async(
@@ -392,6 +400,11 @@ class Daemon:
                 and type(req.get("all_files", False)) is bool
                 and type(req.get("use_bm25", False)) is bool):
             return {"ok": False, "error": "bad request"}
+        # a weight that is not usable is refused, never replaced: the caller
+        # would report the answer under the weight it asked for
+        weight = registry.valid_weight(req.get("bm25_weight", 1.0))
+        if weight is None:
+            return {"ok": False, "error": "bad request"}
         root = Path(repo)
         r = registry.resolve(root)
         if not (r.family_enabled and r.registered):
@@ -417,7 +430,7 @@ class Daemon:
             ri.search(query, n_results=n_results,
                       all_files=req.get("all_files", False),
                       use_bm25=req.get("use_bm25", False), trace=trace,
-                      replay_bm25=True)
+                      replay_bm25=True, bm25_weight=weight)
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
         except ReplayBM25Unavailable:
@@ -539,9 +552,11 @@ class Daemon:
                 "settings": {
                     "n_results": n_results,
                     "all_files": bool(req.get("all_files", False)),
-                    "use_bm25": bool(req.get("use_bm25", False)),
+                    # the effective values: the flag or the registry
+                    "use_bm25": bool(req.get("use_bm25", False))
+                    or r.bm25 is True,
                     "bm25_active": bool(trace.get("bm25_active", False)),
-                    "bm25_weight": 1.0, "rrf_k": RRF_K,
+                    "bm25_weight": r.bm25_weight, "rrf_k": RRF_K,
                     "n_candidates": trace.get("n_candidates", 0),
                     "filter": trace.get("filter", "none")},
                 "index": {"indexed_at": indexed_at, "chunks": chunks,

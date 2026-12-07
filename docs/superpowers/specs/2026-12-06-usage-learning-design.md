@@ -1108,11 +1108,13 @@ Printed in every report so a broken gate is visible. First match wins:
 
 Request: `{"cmd": "replay", "repo": "<abs path>", "query": "...", "n_results": 5, "all_files": false, "use_bm25": false}`
 (`repo` string, `query` string, `n_results` int, `all_files` bool, `use_bm25` bool; step 11
-adds `bm25_weight` float).
+adds `bm25_weight`, a number with 0.01 <= w <= 100, default 1.0).
 
 - Arguments are checked first: `repo` and `query` are non-empty strings of at most 4096
-  characters, `n_results` is an int from 1 to 50, `all_files` and `use_bm25` are bools. A
-  bad request gets `{"ok": false, "error": "bad request"}`, never exception text.
+  characters, `n_results` is an int from 1 to 50, `all_files` and `use_bm25` are bools,
+  `bm25_weight` (when present) is a real number with 0.01 <= w <= 100 (no bool, NaN or
+  infinity; it is never replaced by a default). A bad request gets
+  `{"ok": false, "error": "bad request"}`, never exception text.
 - Same resolution and model checks as `cmd_search`, but it never registers a worktree, never
   queues an index, and **never writes to the usage log**. It calls `RepoIndex.search` with a
   `trace` dict and returns the trace. Like `cmd_search`, it starts the model load in a daemon
@@ -1120,6 +1122,9 @@ adds `bm25_weight` float).
   (4.3).
 - Response: `{"ok": true, "candidates": [{"rank": int, "path": string, "start_line": int, "end_line": int, "returned": bool, "file_type": string, "lang": string}]}`,
   no chunk text. Or `{"ok": false, "status": "warming" | "empty" | "index_error" | "bm25_unavailable"}`.
+- A stored `bm25_corpus.json` is always as fresh as the index (amended in step 11): an
+  index run with BM25 off deletes the file, so replay can never fuse a corpus that missed
+  index changes.
 - `use_bm25: true` when no `bm25_corpus.json` exists: the daemon builds a BM25 index in
   memory from the collection's stored documents into a **separate** cache
   `RepoIndex._replay_bm25`, cleared by `invalidate_caches()`. It is used only by replay.
@@ -1201,66 +1206,145 @@ of 2.7 and 2.8:
    path}. Otherwise `T` = the paths credited to the search. Searches with empty `T` are
    dropped.
 3. Drop the search if no path in `T` exists in the working tree now. Report how many.
-4. Exclude the search if its stored `query` contains `<abs>`: a term was replaced at capture
-   time (2.6), so the stored text is not the query that ran and must not be replayed. The
-   number is printed as "excluded".
-5. De-duplicate on (`norm(query)`, `all_files`, `T`), keeping the episode id of the first.
+4. Exclude the search (the number is printed as "excluded") if:
+   - its stored `query` contains `<abs>`: a term was replaced at capture time (2.6), so the
+     stored text is not the query that ran and must not be replayed;
+   - its stored `query` is blank or longer than 4096 characters: the daemon's `replay`
+     refuses it (4.7);
+   - `T` is the first-edit path and that edit created the file (`edit.created` is true): no
+     search could have returned a file that did not exist.
+5. **Settings the search ran under** (added after review). An item is kept only when the
+   record's effective setting equals the family's current one: BM25 on with the record's
+   `settings.bm25_weight` when `settings.bm25_active` is true, BM25 off otherwise (a
+   `--bm25` search with no corpus ran semantic-only; a record that does not say counts as
+   off). Every other search is left out and counted on the line
+   `N searches left out: made under different settings`. This matters after an `--apply`
+   or a `--reset` and for searches run with the `--bm25` flag. Both kinds of target need
+   it. A target is *from results* when the logged search itself returned a path in `T`
+   (every credited path is; a first-edit path may be): it favours the setting that
+   produced the logged result. A target the search did not return (a miss followed by an
+   edit elsewhere) is in the log only because that setting missed; settings are
+   correlated, so such a sample favours the setting least like the one that logged it. In
+   simulation, a log made entirely under another setting made `tune` propose a winner in
+   up to 299 of 300 runs when these items were kept. So right after a change of settings
+   there is too little data for a while, and the output says why.
+6. De-duplicate on (`norm(query)`, `all_files`, `T`), keeping the first.
+7. Keep the newest `MAX_ITEMS = 300` items; print how many older ones were left out.
 
-Each remaining **item** is `(query, all_files, T, episode)`. Known bias, printed in the
-output: targets that came from hits were found with the current settings, so the benchmark
-favours the incumbent. Only "edited elsewhere" items can favour a challenger.
+Each remaining **item** is `(query, all_files, T, session)`, and all of them ran under the
+current settings. Known bias, printed in the output with both counts: items with a target
+from results favour the incumbent; items scored on a file edited after a search that did
+not return it count against the incumbent.
 
 ### 5.3 Replay and scoring
 
 - Every configuration, **including the current one**, is replayed against today's index
-  through the daemon `replay` command with `n_results` = 5. Logged ranks are not used, so
-  index drift affects all configurations equally.
+  through the daemon `replay` command with `n_results` = 5. Logged ranks are not used.
+  Index drift is therefore the same input for every configuration, but it does **not**
+  affect them equally (amended after review): the text of an edit made right after a query
+  tends to repeat the query's identifiers, which helps keyword matching more than
+  embedding. The output says so, and targets created by the edit are excluded (5.2).
+- The loop runs items outside and settings inside: the four requests for one query are
+  sent back to back, so an index run in the middle of a `tune` cannot put two settings of
+  the same query on different index states. One request per setting (the query is embedded
+  once per request); a request carrying all weights was left out as too large a change to
+  `RepoIndex.search`.
+- A request the daemon refuses as `bad request` skips that one item for every setting; the
+  number is printed (`N queries skipped: the search daemon refused them`).
 - Per item: `rr` = `1 / rank` of the first returned candidate whose path is in `T`, else 0.
   `hit` = `rr > 0`.
 - Per configuration: `MRR` = mean `rr`, `hit@5` = mean `hit`, `top1` = share with `rr == 1`.
 
 ### 5.4 Choosing a winner
 
-Constants in `engine/tune.py`: `MIN_QUERIES = 50`, `MIN_SESSIONS = 10`,
-`MIN_MRR_GAIN = 0.03`, `BOOTSTRAP_N = 1000`.
+Constants in `engine/tune.py`: `MIN_QUERIES = 50`, `MIN_SESSIONS = 20`,
+`MAX_SESSION_SHARE = 0.40`, `MIN_MRR_GAIN = 0.03`, `ALPHA = 0.025`, `BOOTSTRAP_N = 5000`.
 
 1. **Minimum data.** Fewer than `MIN_QUERIES` items or fewer than `MIN_SESSIONS` distinct
-   `session_id` values: print `not enough data: N of 50 queries, S of 10 sessions`, exit 0.
-   `--apply` then writes nothing.
-2. **Configurations.** BM25 off; BM25 on with weight 0.5, 1.0, 2.0. The incumbent is the
-   family's current setting (`bm25`, `bm25_weight`). If BM25 replay answers
-   `bm25_unavailable`, print that and keep the incumbent.
-3. **A challenger beats the incumbent only if all three hold:**
+   `session_id` values: print `not enough data: N of 50 queries, S of 20 sessions`, exit 0.
+   If one session supplies more than `MAX_SESSION_SHARE` of the items: print
+   `not enough evidence: one session dominates`, exit 0. In both cases nothing is replayed
+   and `--apply` writes nothing. The rule is checked again after replay on the items that
+   were really scored.
+2. **Configurations.** BM25 off; BM25 on with weight 0.5, 1.0, 2.0 (plus the family's own
+   weight when it is not one of these). The incumbent is the family's current setting
+   (`bm25`, `bm25_weight`); the other `N` are the challengers. If BM25 replay answers
+   `bm25_unavailable`, print that and `nothing compared: keyword replay was not available`,
+   and keep the incumbent.
+3. **A challenger beats the incumbent only if all four hold:**
    - `MRR_challenger - MRR_incumbent >= MIN_MRR_GAIN`;
-   - paired bootstrap **by episode** (resample episodes with replacement, each bringing all
-     its items; `BOOTSTRAP_N` resamples; `random.Random(0)`): the 2.5th percentile of the
-     MRR difference is above 0;
-   - `hit@5` is not lower than the incumbent's.
+   - `hit@5` is not lower than the incumbent's;
+   - the MRR gain stays above 0 when the items of the largest session are removed;
+   - paired bootstrap **by session** (resample sessions with replacement, each bringing all
+     its items; a search without a session id is a cluster of its own; `BOOTSTRAP_N`
+     resamples; `random.Random(0)`): the lower end of the interval of the MRR difference is
+     above 0. Because the best of `N` challengers is picked, the one-sided level is
+     `ALPHA / N` (Bonferroni): the interval runs between the `ALPHA / N` and
+     `1 - ALPHA / N` percentiles. Both ends are then moved away from the observed gain by
+     the factor `sqrt(k / (k - 1)) * t / z` for `k` sessions (`t`: Student quantile with
+     `k - 1` degrees of freedom, `z`: normal quantile, both at that level; 1.12 for 20
+     sessions), because plain percentiles are too narrow with few clusters.
 4. Among challengers that pass, the largest MRR gain wins. Ties go to BM25 off, then to
-   weight 1.0. If none passes, the incumbent stays.
+   weight 1.0. If none passes, the incumbent stays. The winner's line shows the interval
+   labelled `adjusted for N settings`, and a note says the best of `N` was picked.
+
+Measured under pure noise (all settings drawn from one distribution; independent,
+correlated, and with a session effect per setting; 1,000 to 2,000 seeds per shape): a
+winner is proposed in about 2.5% of runs with balanced sessions (60 items in 20 sessions:
+1.8 to 2.6%), and in up to about 5% when a few sessions hold most of the items (100 items
+with three sessions of 25: 2.9 to 4.8%). The widening uses the raw session count, which
+overstates the evidence in that shape; using an effective count was tried and rejected as
+too strict (power at a true +0.10 fell from 20% to 3%). A test holds the balanced shape at
+no more than 3% over 300 seeds. The rule as it was before the review round (episode
+clusters, a level of 2.5% per challenger, no leave-out rule) gave 7.7% on the same data
+(300 seeds).
+
+Power is low for small gains, by design. With a true gain of +0.05 to +0.10 MRR at 60 to
+100 queries the rule finds a winner in roughly 10 to 50% of runs (+0.20: 60 to 97%). So
+for a small real gain at this data size `not enough evidence` is the usual answer. It
+means "not shown", not "no difference".
 
 ### 5.5 CLI and what `--apply` writes
 
 ```
-code-search tune [--apply] [--days N]
+code-search tune [--apply | --reset] [--days N]
 ```
 
 Runs for the family of the current directory. It needs the daemon and a warm model, and
-waits for warm-up like `search` does. Without `--apply` it changes nothing: no registry
-write, no index write, no usage-log write. Same error path as `insights` (4.1).
+waits for warm-up like `search` does (up to 300 s), but it never starts a daemon: with
+enough data and no daemon it prints one fixed sentence and exits 1. Without `--apply` it
+changes nothing: no registry write, no index write, no usage-log write, and no file is
+created. Same error path as `insights` (4.1). `--days` is 1 to 3650, default 90.
+
+Replay is bounded (amended in step 11): each request has a 120 s timeout, all requests of
+one run share a 600 s deadline, and the first request that gets no answer ends the run with
+a fixed sentence. Nothing is proposed or applied from a partial run. At most 300 items are
+replayed (5.2), and a progress line with counts only goes to stderr at most every 10 s
+(`code-search tune: replayed 120 of 300 queries`).
+
+Ctrl-C prints one fixed sentence on stderr and exits 130, never a traceback:
+`code-search tune: interrupted. Nothing changed.` before the registry write, or, after it,
+the `applied:` or `reset:` line (if not yet printed) and
+`code-search tune: interrupted. The change above was already written to the registry.`
+SIGINT is ignored for the duration of the write itself, so an interrupt is always clearly
+on one side of it. `insights` prints `code-search insights: interrupted.` and exits 130.
 
 ```
-code-search tune: 84 queries from 19 sessions (6 dropped: target no longer exists; 2 excluded: query holds <abs>)
-note: this benchmark is built from past results and favours the current settings
+code-search tune: 84 queries from 23 sessions (6 dropped: target no longer exists; 2 excluded: query not replayable as stored, or target created by the edit)
+  11 searches left out: made under different settings
+  0 older queries left out: only the newest 300 are replayed
+note: every query here ran under the current settings: 61 are scored on a target those settings returned, which favours them; 23 on a target edited after a search that did not return it, which counts against them
+note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move a row, and not every setting by the same amount
 
-  setting                    MRR    hit@5   top1
-  bm25 off (current)         0.52   0.71    0.40
-  bm25 on, weight 0.5        0.55   0.74    0.42
-  bm25 on, weight 1.0        0.61   0.79    0.49   <- winner (+0.09 MRR, 95% CI +0.03 to +0.15)
-  bm25 on, weight 2.0        0.58   0.77    0.46
+  setting                        MRR    hit@5   top1
+  bm25 off (current)             0.52   0.71    0.40
+  bm25 on, weight 0.5            0.55   0.74    0.42
+  bm25 on, weight 1.0            0.61   0.79    0.49   <- winner (+0.09 MRR, interval +0.02 to +0.16, adjusted for 3 settings)
+  bm25 on, weight 2.0            0.58   0.77    0.46
   result count: not evaluated
   chunk merging, chunk size: not tunable by replay in this release
 
+note: the winner is the best of 3 settings compared with the current one; the interval is widened to allow for that
 Nothing changed. To adopt: code-search tune --apply
 ```
 
@@ -1269,7 +1353,9 @@ against `tune`.
 
 `--apply` writes the winner into the family's entry in `~/.code-search/registry.json`,
 through a new `registry.set_search_settings(root, bm25, bm25_weight, tuned)` under the
-existing registry lock:
+existing registry lock. `tuned.previous` is filled in by that function, under the lock,
+from the entry as it is loaded for the write (not from a value read before the replay,
+which can run for minutes):
 
 ```json
 "<family_id>": {
@@ -1286,8 +1372,8 @@ existing registry lock:
 
 | Field | Type |
 |---|---|
-| `bm25` | bool (existing key) |
-| `search.bm25_weight` | float |
+| `bm25` | bool (existing key). `registry.resolve` takes only a real `true` as on, so the indexer, search and tune agree. |
+| `search.bm25_weight` | float, 0.01 <= w <= 100. Anything else (a bool, a string, NaN, infinity, a smaller or larger number) counts as 1.0 and never raises. The lower bound keeps the printed weight free of an exponent. |
 | `search.tuned.at` | string, UTC ISO 8601 |
 | `search.tuned.queries` | int |
 | `search.tuned.mrr_before`, `mrr_after` | float |
@@ -1295,21 +1381,53 @@ existing registry lock:
 | `search.tuned.previous.bm25_weight` | float |
 
 `--apply` prints the previous and the new values
-(`applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved in the registry`). If
-BM25 was turned on, it queues a reindex so the corpus file is built (the existing bootstrap
-path fills it from the index without re-embedding). With no winner it prints
-`no change: current settings stay` and writes nothing. To undo: put the `previous` values
-back by editing `registry.json`. No `--reset` flag in this release.
+(`applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved in the registry`). With
+no winner it prints `no change: current settings stay` and writes nothing.
+
+**Reindex after a change of the BM25 flag** (amended after review). When `--apply` or
+`--reset` changes `bm25` in either direction, it asks the daemon for an index run in every
+registered worktree of the family whose directory exists: turned on, the corpus file is
+built (the existing bootstrap path fills it from the index without re-embedding); turned
+off, the stored corpus is deleted. It is an ordinary index run, so files changed since the
+last one are indexed as usual. It prints `reindex queued (worktrees: N): ...`, and for
+those that could not be queued `reindex not queued (worktrees: N): it runs at the next
+session start there, or run code-search reindex`. Nothing after the registry write can fail
+the command: a daemon that is gone or answers nonsense gives that second line and exit 0.
+
+**No stale corpus.** An index run with BM25 off deletes `bm25_corpus.json` and drops the
+copy in memory. Without this, a corpus kept through an off period would miss every change
+indexed meanwhile and be fused again later (by `search --bm25`, by the replay of "bm25 on",
+and after BM25 is turned on again, when only changed chunks are updated). With BM25 off in
+the registry, `search --bm25` therefore finds no corpus and runs semantic-only with
+`bm25_active: false`, as in a repo that never had BM25. The index job reads the `bm25` flag
+from the registry when it starts, not when it was queued, because a queued job absorbs
+later requests for the same repo.
+
+`--reset` (added in step 11, by the plan owner's ruling) undoes tuning: it puts
+`previous.bm25` back, removes `search` (so the weight is the default 1.0 again), and prints
+the old and the new values, all in one transaction under the registry lock
+(`registry.reset_search_settings`). It reads no log and needs no daemon for the write. With
+no `search` entry it prints `nothing to reset` and writes nothing. So that `--reset` always
+leads back to the state before tuning, an `--apply` on top of an earlier `--apply` keeps
+the earlier `previous` instead of overwriting it. A `previous` of the wrong type is never
+put back: `--reset` then leaves `bm25` as it is and says the saved values were unreadable.
+It also repairs an entry whose `search` object is damaged in any other way. Two limits,
+both documented for users: `--reset` returns to the settings from before the first
+`--apply` even if `enable --bm25` was run later; and a `search.bm25_weight` set by hand
+without a `tuned` record is not restored (reset always gives 1.0).
 
 Engine changes that make the stored settings take effect (all in step 11):
 
-- `Resolved` gains `bm25_weight: float = 1.0`, read from `fam["search"]["bm25_weight"]`.
+- `Resolved` gains `bm25_weight: float = 1.0`, read from `fam["search"]["bm25_weight"]`
+  through `registry.valid_weight`.
 - `cmd_search` computes effective settings: `use_bm25 = req.use_bm25 or r.bm25`,
   `bm25_weight = r.bm25_weight`. The `search` record logs the effective values.
 - `Daemon._on_repo_change` uses the `bm25` value from its own `registry.resolve(root)` call
   instead of the value bound into the watch at first `cmd_watch`. Without this, a repo whose
   BM25 was turned on by `--apply` would keep reindexing with `bm25=False` and the corpus
   would go stale while searches fuse it.
+- `Daemon._queue_index`'s job uses the `bm25` value it resolves when it starts, and
+  `RepoIndex.index(use_bm25=False)` deletes `bm25_corpus.json` (see "No stale corpus").
 - Side effect, intended: a repo enabled with `--bm25` now actually searches with BM25 by
   default.
 
@@ -1354,7 +1472,7 @@ depends on 9. Step 11 depends on 10.
 | Daemon `replay` request and response | 4.7 | 10 | 10, 11, `eval/unit.py` |
 | `insights.build_tasks`, `join_searches`, `build_episodes`, and the term definitions of 2.7 and 2.8 | 4.2 | 10 | 10, 11 |
 | `engine/health_ranges.json` | 4.5 | 10 | 10 |
-| Registry `bm25`, `search.bm25_weight`, `search.tuned`; `Resolved.bm25_weight`; `registry.set_search_settings` | 5.5 | 11 | 11 |
+| Registry `bm25`, `search.bm25_weight`, `search.tuned`; `Resolved.bm25_weight`; `registry.set_search_settings`, `reset_search_settings`, `valid_weight`, `worktree_paths` | 5.5 | 11 | 11 |
 | `settings.bm25_weight` in the `search` record | 2.6 | 9 writes `1.0`, 11 writes the effective value | 10, 11 |
 
 ### Step 9: capture
@@ -1507,10 +1625,10 @@ Tests:
 
 | File | Change |
 |---|---|
-| `engine/tune.py` (new, stdlib) | Constants of 5.4; `build_benchmark(episodes, family_id, root)`, `score(config, items, replay)`, `bootstrap_ci(items, a, b)`, `choose(results)`, `render`. |
+| `engine/tune.py` (new, stdlib) | Constants of 5.4; `build_benchmark(episodes, family_id, root, incumbent)`, `evidence_gap(items)`, `score(item, cands)`, `evaluate(items, incumbent, replay)`, `bootstrap_ci(items, a, b, alpha)`, `choose(results)`, `render`. |
 | `engine/repo_index.py` | `_rrf_merge(..., bm25_weight=1.0)`; `search(..., bm25_weight=1.0)` passed through. |
-| `engine/registry.py` | `Resolved.bm25_weight`; `set_search_settings(...)`; `resolve` reads `fam["search"]`. |
-| `engine/daemon.py` | Effective settings in `cmd_search`; `_on_repo_change` uses the resolved `bm25`; `cmd_replay` accepts `bm25_weight`. |
+| `engine/registry.py` | `Resolved.bm25_weight`; `valid_weight`; `set_search_settings(...)`, `reset_search_settings(root)`, `worktree_paths(family_id)`; `resolve` reads `fam["search"]` and takes only `true` for `bm25`. |
+| `engine/daemon.py` | Effective settings in `cmd_search`; `_on_repo_change` and the index job use the resolved `bm25`; `cmd_replay` accepts `bm25_weight` and refuses a bad one. |
 | `engine/cli.py` | `tune` subcommand with the error path of 4.1. |
 | `commands/code-search.md`, `README.md` | Document `tune`. |
 | CI 3.9 import check | Add `engine.tune`. |
@@ -1521,8 +1639,11 @@ Tests:
   target is gone; de-duplication); scoring against a fake replay; below minimum data prints
   the message and `--apply` writes nothing; sessions counted by distinct `session_id`; a
   challenger with a large consistent gain wins; a challenger with a gain under 0.03, or a
-  bootstrap interval crossing 0, or a lower hit rate does not; **bootstrap by episode**: ten
-  items from one episode do not produce a winner that ten items from ten episodes would;
+  bootstrap interval crossing 0, or a lower hit rate does not; **bootstrap by session**: ten
+  items from one session do not produce a winner that ten items from ten sessions would;
+  the corrected level, the leave-largest-session-out rule, the 40% share rule, and the
+  noise test of 5.4; items made under other settings (hits and misses) are left out and
+  counted, with a simulation of a log made entirely under another setting;
   tie-breaks; `bm25_unavailable` keeps the incumbent; output has `result count: not evaluated`;
   **without `--apply` the registry file bytes, the index dir listing and the usage log are
   unchanged**; `--apply` writes exactly the keys of 5.5 including `previous`, prints the

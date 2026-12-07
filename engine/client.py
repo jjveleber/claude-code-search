@@ -31,7 +31,8 @@ def request(payload: dict, timeout: float = 30.0) -> dict:
                     break
                 buf += chunk
         return json.loads(buf.split(b"\n")[0])
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
+        # ValueError: an answer that is not JSON, or not UTF-8
         raise DaemonUnavailable(str(e))
 
 

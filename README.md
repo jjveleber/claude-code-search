@@ -71,7 +71,7 @@ Returns the top 5 most relevant code chunks with file paths and line numbers.
 | Flag | Description |
 |---|---|
 | `--top N` | Return top N results (default: 5) |
-| `--bm25` | Enable BM25 hybrid ranking (requires the repo enabled with `--bm25`) |
+| `--bm25` | Use BM25 hybrid ranking for this search (requires the repo enabled with `--bm25`, where it is already the default) |
 | `--all` | Include documentation and generated files in results (default: prod and test only) |
 
 A `SessionStart` hook handles the rest automatically: it registers/watches the current repo with the central daemon, triggers a catch-up incremental index if files changed since last session, and injects the Precision Protocol (the "search before grep" rule) into context. There is nothing to start or stop manually.
@@ -84,7 +84,7 @@ A `SessionStart` hook handles the rest automatically: it registers/watches the c
 /code-search enable --bm25
 ```
 
-Then pass `--bm25` at query time to use Reciprocal Rank Fusion to merge semantic and keyword results.
+Searches in that repo then use Reciprocal Rank Fusion to merge semantic and keyword results. In a repo enabled without it, `--bm25` at query time has no effect until the keyword corpus exists. `code-search tune` (below) can measure on your own usage whether BM25 helps, and turn it on or off.
 
 **Health check.** `code-search doctor` reports pass, fail or skip for each component as it is checked: the registry, the venv, the daemon, the compute device the model actually loaded on, the model cache (the pinned snapshot, as the daemon sees it), the file watcher, and a test search (the last two only inside an enabled repo). `code-search doctor --json` prints the same report with full detail. It exits non-zero when a component fails. The report is printed locally and sent nowhere.
 
@@ -141,6 +141,46 @@ For the under-use check and the BM25 comparison, `insights` asks the daemon to r
 `insights` is read-only and local. It opens no network connection, creates and writes no file, and has no export option.
 
 **Episode review.** `code-search insights --episodes` (with `--repo`, `--days N`, `--limit N`, default 20) prints the failed and unclear episodes in full: each query, each returned file, and what Claude did next. It is the one view that shows queries and file paths. It is meant for you, or a Claude session on the same machine, to read and work out why an episode went wrong. Its first and last lines say so: the output is for local use only and must not be copied off the machine. Text from the log is printed quoted and escaped, so nothing in it can act on the terminal.
+
+## Tuning from your own usage
+
+`code-search tune` checks, for the repo of the current directory, whether another ranking setting would have served your past searches better. It builds a private benchmark from the usage log: each logged search, paired with the file Claude went on to edit or open. It then asks the running daemon to run those queries again (`replay`) under four settings: BM25 off, and BM25 on with a fusion weight of 0.5, 1.0 or 2.0.
+
+```bash
+code-search tune            # propose only: changes nothing
+code-search tune --apply    # adopt the winner for this repo, if there is one
+code-search tune --reset    # go back to the settings from before tuning
+code-search tune --days 30  # use the last 30 days of the log (default 90)
+```
+
+It only proposes. A setting is named the winner only when the evidence is there:
+
+- at least 50 queries from at least 20 sessions, with no single session supplying more than 40% of them;
+- a gain of at least 0.03 in mean reciprocal rank, and no drop in the share of queries whose target is returned;
+- the gain stays above zero when the largest session is left out;
+- an interval for the gain that stays above zero. It is resampled by session, and because the best of several settings is picked, it is wider than a plain 95% interval (the 2.5% level is divided by the number of settings compared). The output labels it "adjusted for N settings".
+
+Otherwise it says there is not enough data or not enough evidence, and proposes nothing.
+
+Two limits of such a rule. On pure noise it still proposes a winner now and then: in simulation about 2.5% of runs with balanced sessions, up to about 5% when a few sessions hold most of the queries. And it often misses a small real gain: for a true gain of about +0.05 to +0.10 MRR at 60 to 100 queries, "not enough evidence" is the usual answer. It means the gain was not shown, not that there is no difference. More logged searches make the answer sharper.
+
+How to read it:
+
+- Only searches that ran under the current settings count. The rest are left out and counted ("searches left out: made under different settings"). A file that a past search returned favours the setting that search ran under; a file it did not return is in the log only because that setting missed, which favours the settings least like it. This matters after `--apply` or `--reset`, and for searches run with `--bm25`. So right after a change there is too little data for a while.
+- The first note in the output gives two counts: queries scored on a file the current settings returned (these favour the current settings), and queries scored on a file edited after a search that did not return it (these count against the current settings).
+- Every setting, the current one included, is replayed against the index as it is today, not as it was when each search ran. Files changed since then can move the numbers, and not every setting by the same amount. A file that the edit itself created is never used as a target.
+- At most the newest 300 queries are replayed. A stored query in which a path was replaced by `<abs>`, or one longer than 4096 characters, is never replayed. A long run prints a progress count on stderr.
+- Result count, chunk merging and chunk size are not tuned in this release.
+
+`--apply` writes the winner into this repo's entry in `~/.code-search/registry.json` (`bm25`, `search.bm25_weight`, and `search.tuned` with the date, the numbers and the previous values) and prints the old and the new values. From then on every search in that repo uses them, and each search record logs the settings it used. When BM25 is turned on or off, a reindex is queued in every worktree of the repo: on, it builds the keyword corpus from the index; off, it removes the stored corpus so that it cannot go stale. It is an ordinary index run, so files changed since the last one are indexed as usual. If the daemon is not running, the output says so, and the reindex happens at the next session start (or run `code-search reindex`).
+
+`--reset` puts back the values the repo had before tuning. Two things to know: it returns to the settings from before the first `--apply`, even if you ran `code-search enable --bm25` later (run that again after the reset if you want BM25 on). And a `search.bm25_weight` you set by hand in the registry, without a `tuned` record, is not restored: after a reset the weight is 1.0. A weight in the registry must be a number from 0.01 to 100; anything else counts as 1.0.
+
+With BM25 off for a repo, `code-search search --bm25` has no keyword corpus to use and runs semantic-only, as in a repo that never had BM25.
+
+Ctrl-C stops `tune` with one line and exit status 130. The line says whether anything was written.
+
+The output holds numbers and setting names only: no query, no file path, no repo name. `tune` never starts the daemon (with enough data and no daemon it says so), opens no network connection, and replay writes nothing to the usage log.
 
 ## Network use
 

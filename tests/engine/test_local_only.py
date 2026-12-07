@@ -534,3 +534,53 @@ def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
     assert not (home / "daemon.sock").exists()
     assert not (home / "daemon.pid").exists()
     assert tree() == before
+
+
+@pytest.mark.parametrize("argv, sessions, rc", [
+    (["tune"], 2, 0), (["tune", "--apply"], 2, 0), (["tune", "--reset"], 2, 0),
+    (["tune"], 22, 1), (["tune", "--apply"], 22, 1)])
+def test_tune_with_network_blocked(tripwire, tmp_path, monkeypatch, argv,
+                                   sessions, rc):
+    """`tune` reads the local log. Short of data it says so; with enough
+    data and no daemon it says that. Either way it opens no network socket,
+    starts no daemon and writes nothing."""
+    from engine import registry, usagelog
+    from tests.engine.test_insights import A, Log
+    env, log = tripwire
+    home = tmp_path / "csh"
+    env["CODE_SEARCH_HOME"] = str(home)
+    repo = make_repo(tmp_path)
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(home))
+    reg = registry.enable(repo)
+    for s in range(sessions):
+        events = Log(session="sess-%d" % s, repo=reg.repo_id,
+                     family=reg.family_id)
+        events.session_start(0)
+        for i in range(5):
+            events.prompt(1000 * i + 1, "P%d" % i)
+            events.search(1000 * i + 10, "where is thing %d %d" % (s, i), A)
+            events.edit(1000 * i + 300, "a.py", 1, 1)
+        for ev in events.events:
+            assert usagelog.append(ev)
+
+    def tree():
+        return sorted((str(p.relative_to(home)), p.read_bytes())
+                      for p in home.rglob("*") if p.is_file())
+    before = tree()
+    r = subprocess.run([sys.executable, "-m", "engine.cli", *argv], cwd=repo,
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == rc, (r.stdout, r.stderr)
+    if argv[-1] == "--reset":
+        assert "nothing to reset" in r.stdout
+    elif rc == 0:
+        assert "not enough data: 10 of 50 queries, 2 of 20 sessions" \
+            in r.stdout and r.stderr == ""
+    else:
+        assert r.stdout == "" and r.stderr.startswith(
+            "code-search tune: the search daemon is not running")
+    assert "LOADED" in log.read_text(), "tripwire was not in the CLI process"
+    assert _blocked(log) == []
+    # no daemon was started, and nothing was written under the home
+    assert not (home / "daemon.sock").exists()
+    assert not (home / "daemon.pid").exists()
+    assert tree() == before

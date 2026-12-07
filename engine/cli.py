@@ -538,8 +538,36 @@ def cmd_insights(args) -> int:
         # imported here: no other subcommand pays for it or depends on it
         from engine import insights
         return insights.run(args)
+    except KeyboardInterrupt:
+        # read-only command: no traceback (it would show the install path)
+        print(INSIGHTS_INTERRUPTED, file=sys.stderr)
+        return 130
     except Exception:
         print(INSIGHTS_ERROR, file=sys.stderr)
+        return 1
+
+
+TUNE_INTERNAL_ERROR = "code-search tune: internal error, no result produced"
+# The same sentence as tune's own: `tune.run` handles an interrupt itself
+# once it runs (it knows whether the registry was written), so one that
+# arrives here came before anything was changed.
+TUNE_INTERRUPTED = "code-search tune: interrupted. Nothing changed."
+INSIGHTS_INTERRUPTED = "code-search insights: interrupted."
+
+
+def cmd_tune(args) -> int:
+    """Replay tuning for the repo of the current directory. Proposes only,
+    unless --apply or --reset is given. Same error path as `insights`."""
+    try:
+        # imported here, inside the try: a module that fails to load must
+        # end in the same fixed sentence, and other commands never load it
+        from engine import tune
+        return tune.run(args)
+    except KeyboardInterrupt:
+        print(TUNE_INTERRUPTED, file=sys.stderr)
+        return 130
+    except Exception:
+        print(TUNE_INTERNAL_ERROR, file=sys.stderr)
         return 1
 
 
@@ -587,13 +615,18 @@ def main(argv=None) -> int:
     ip.add_argument("--no-replay", action="store_true")
     ip.add_argument("--episodes", action="store_true")
     ip.add_argument("--limit", type=_int_between(1, 1000000), default=20)
+    tp = sub.add_parser("tune")
+    tg = tp.add_mutually_exclusive_group()
+    tg.add_argument("--apply", action="store_true")
+    tg.add_argument("--reset", action="store_true")
+    tp.add_argument("--days", type=int, default=90)
 
     args = p.parse_args(argv)
     return {"search": cmd_search, "enable": cmd_enable,
             "disable": cmd_disable, "status": cmd_status,
             "reindex": cmd_reindex, "gc": cmd_gc,
             "setup": cmd_setup, "doctor": cmd_doctor,
-            "insights": cmd_insights}[args.cmd](args)
+            "insights": cmd_insights, "tune": cmd_tune}[args.cmd](args)
 
 
 if __name__ == "__main__":

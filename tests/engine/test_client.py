@@ -49,6 +49,30 @@ def test_request_round_trip():
         stop()
 
 
+@pytest.mark.parametrize("raw", [
+    b'{"ok": "\xff"}\n', b"\x80\x81\n", b"not json\n", b"\n", b""])
+def test_request_with_an_unusable_answer_is_daemon_unavailable(raw):
+    """Bytes that are not UTF-8 raise UnicodeDecodeError, a ValueError but
+    not a JSONDecodeError: callers only handle DaemonUnavailable."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(paths.socket_path()))
+    srv.listen(1)
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(raw)
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(client.DaemonUnavailable):
+            client.request({"cmd": "reindex"}, timeout=5.0)
+    finally:
+        t.join(5)
+        srv.close()
+
+
 def test_request_raises_when_no_daemon():
     with pytest.raises(client.DaemonUnavailable):
         client.request({"cmd": "ping"})

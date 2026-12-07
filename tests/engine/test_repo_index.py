@@ -352,6 +352,60 @@ def test_search_trace_with_bm25_is_not_truncated(tmp_path):
         1.0 / (60 + top["sem_rank"]) + 1.0 / (60 + top["bm25_rank"]))
 
 
+def test_no_stale_corpus_after_a_period_with_bm25_off(tmp_path):
+    """The reviewer's scenario: a symbol moves between files while BM25 is
+    off (after `tune --apply` or `--reset`). An index run without BM25
+    removes the stored corpus, so nothing can fuse the old text later: not
+    a `--bm25` search, not the replay of "bm25 on", and not the search
+    after BM25 is turned on again."""
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    (repo / "other.py").write_text("def unrelated_thing():\n    return 1\n")
+    _git("add", ".", cwd=repo)
+    idx = tmp_path / "idx"
+    corpus = idx / "bm25_corpus.json"
+    ri = RepoIndex(repo, idx)
+
+    def bm25_ranks(**kw):
+        trace = {}
+        ri.search("zebra_crossing_signal", n_results=5, use_bm25=True,
+                  trace=trace, **kw)
+        ranks = {c["path"]: c["bm25_rank"] for c in trace["candidates"]}
+        return trace["bm25_active"], ranks.get("widget.py"), \
+            ranks.get("other.py")
+    ri.index(use_bm25=True)
+    active, widget, other = bm25_ranks()
+    assert active and widget == 1 and other != 1
+    # BM25 goes off; the symbol moves; the file change is indexed
+    (repo / "widget.py").write_text("def nothing_here():\n    return 0\n")
+    (repo / "other.py").write_text(
+        "def zebra_crossing_signal():\n    return 'moved here'\n")
+    ri.index(use_bm25=False)
+    assert not corpus.exists(), "a corpus left here goes stale"
+    assert ri._bm25 is None and not ri._bm25_loaded
+    # `search --bm25` now behaves as in a repo that never had BM25
+    assert bm25_ranks()[0] is False
+    # the replay of "bm25 on" reads the index, not an old file
+    active, widget, other = bm25_ranks(replay_bm25=True)
+    assert active and other == 1 and widget != 1
+    assert not corpus.exists()
+    # BM25 on again: the corpus is built from the index as it is now
+    ri.index(use_bm25=True)
+    stored = json.loads(corpus.read_text())
+    assert "zebra_crossing_signal" in stored["other.py::0"]
+    assert "zebra_crossing_signal" not in stored["widget.py::0"]
+    active, widget, other = bm25_ranks()
+    assert active and other == 1 and widget != 1
+    # a run without BM25 in an index that never had a corpus: no error
+    ri.index(use_bm25=False)
+    ri.index(use_bm25=False)
+    ri.close()
+
+
 # ---- replay-only BM25 (insights and eval; spec 4.7) --------------------------
 def test_replay_bm25_is_built_in_memory_and_never_used_by_a_real_search(
         indexed, monkeypatch):
@@ -422,6 +476,95 @@ def test_search_trace_bm25_only_candidate_and_filtered_chunk(tmp_path):
         assert c["bm25_score"] is None and isinstance(c["sem_dist"], float)
         assert c["rrf"] == pytest.approx(1.0 / (60 + c["sem_rank"]))
     assert len(bm25_only) + len(sem_only) < len(cands) or sem_only
+
+
+# ---- BM25 fusion weight (step 11; spec 5.1) ----------------------------------
+def _rrf_merge_before_step_11(semantic_ids, bm25_ids, k=60):
+    """The fusion as it was before the weight existed, kept here to pin
+    that weight 1.0 changes nothing."""
+    scores = {}
+    for rank, cid in enumerate(semantic_ids, 1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    for rank, cid in enumerate(bm25_ids, 1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    return sorted(scores, key=lambda c: scores[c], reverse=True)
+
+
+def test_rrf_weight_one_is_the_unweighted_fusion():
+    import random
+    from engine.repo_index import _rrf_merge
+    rng = random.Random(7)
+    ids = ["c%d" % i for i in range(60)]
+    for _ in range(200):
+        sem = rng.sample(ids, rng.randint(0, 40))
+        bm = rng.sample(ids, rng.randint(0, 40))
+        want = _rrf_merge_before_step_11(sem, bm)
+        assert _rrf_merge(sem, bm) == want
+        assert _rrf_merge(sem, bm, bm25_weight=1.0) == want
+
+
+def test_rrf_weight_moves_bm25_candidates():
+    from engine.repo_index import _rrf_merge
+    sem, bm = ["a", "b", "c", "d"], ["x", "c"]
+    assert _rrf_merge(sem, bm) == ["c", "a", "x", "b", "d"]
+    # a large weight: BM25's own order first, then the rest
+    assert _rrf_merge(sem, bm, bm25_weight=100.0) == ["x", "c", "a", "b", "d"]
+    # a small weight: the BM25-only chunk falls behind every semantic one
+    assert _rrf_merge(sem, bm, bm25_weight=0.01) == ["a", "b", "c", "d", "x"]
+
+
+def test_search_bm25_weight(tmp_path):
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    _git("add", ".", cwd=repo)
+    ri = RepoIndex(repo, tmp_path / "idx")
+    ri.index(use_bm25=True)
+    # a query about the handlers that also names the zebra: the widget chunk
+    # is BM25's best hit and far down the semantic list
+    q = "handler request dispatch zebra"
+    base, one, heavy, light = {}, {}, {}, {}
+    r_base = ri.search(q, n_results=3, use_bm25=True, trace=base)
+    r_one = ri.search(q, n_results=3, use_bm25=True, trace=one,
+                      bm25_weight=1.0)
+    ri.search(q, n_results=3, use_bm25=True, trace=heavy, bm25_weight=1000.0)
+    ri.search(q, n_results=3, use_bm25=True, trace=light, bm25_weight=0.02)
+    plain = {}
+    r_plain = ri.search(q, n_results=3, trace=plain)
+    r_plain_weighted = ri.search(q, n_results=3, bm25_weight=1000.0)
+    ri.close()
+
+    # weight 1.0 is today's ranking, exactly: results, order and scores
+    assert r_one == r_base and one == base
+    sem = [c["chunk_id"] for c in sorted(
+        (c for c in base["candidates"] if c["sem_rank"]),
+        key=lambda c: c["sem_rank"])]
+    bm = [c["chunk_id"] for c in sorted(
+        (c for c in base["candidates"] if c["bm25_rank"]),
+        key=lambda c: c["bm25_rank"])]
+    assert [c["chunk_id"] for c in base["candidates"]] \
+        == _rrf_merge_before_step_11(sem, bm)
+
+    def rank_of(trace, path="widget.py"):
+        return next(c["rank"] for c in trace["candidates"]
+                    if c["path"] == path)
+    widget = next(c for c in base["candidates"] if c["path"] == "widget.py")
+    assert widget["bm25_rank"] == 1
+    assert widget["sem_rank"] is None or widget["sem_rank"] > 1
+    # a large weight moves BM25's best chunk to the top, a small one down
+    assert rank_of(heavy) == 1
+    assert rank_of(light) > rank_of(base) >= rank_of(heavy)
+    assert [c["chunk_id"] for c in heavy["candidates"]][:len(bm)] == bm
+    top = heavy["candidates"][0]
+    assert top["rrf"] == pytest.approx(
+        (1.0 / (60 + top["sem_rank"]) if top["sem_rank"] else 0.0)
+        + 1000.0 / (60 + top["bm25_rank"]))
+    # without BM25 the weight has nothing to act on
+    assert r_plain_weighted == r_plain
+    assert all(c["rrf"] is None for c in plain["candidates"])
 
 
 def test_a_slow_replay_bm25_build_blocks_nobody(indexed, monkeypatch):

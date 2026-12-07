@@ -846,3 +846,14 @@ def test_mutation_fuzz_with_a_hostile_replay(home):
                                             lambda *a: answer)
                 text = insights.render_text(rep) + insights.render_json(rep)
                 assert "zq" not in text.lower(), (event["type"], path)
+
+
+def test_ctrl_c_is_one_fixed_line_and_exit_130(home, capsys, monkeypatch):
+    """No traceback: it would show the install path, so the user name."""
+    def interrupt(args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(insights, "run", interrupt)
+    rc = cli.main(["insights"])
+    captured = capsys.readouterr()
+    assert (rc, captured.out, captured.err) == (
+        130, "", "code-search insights: interrupted.\n")
