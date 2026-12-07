@@ -157,7 +157,13 @@ Phase A: land and harden
   `CLAUDE.md`. The survey's "Precision Protocol text also in root CLAUDE.md" was not so.
 
 Phase B: learning
-- [ ] 8. Learning spec
+- [x] 8. Learning spec. PR #51: `docs/superpowers/specs/2026-12-06-usage-learning-design.md`,
+  user summary in `2026-12-06-usage-learning-summary.md` next to it. Hook inputs verified
+  against the official docs and by a live probe (Claude Code 2.1.337). Adversarial review:
+  4 critical, 14 important, 10 minor, all applied; second pass: ready to implement.
+  Notable: raw Bash commands are never stored; result-count tuning cut; three health
+  measures judged (skip rate reported without a verdict). Prerequisites from PR #49:
+  exec-form hooks, stdlib side imports on Python 3.9.
 - [ ] 9. Capture
 - [ ] 10. Insights, health check, episode review
 - [ ] 11. Replay tuning
