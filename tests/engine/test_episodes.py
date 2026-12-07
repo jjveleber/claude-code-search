@@ -4,7 +4,7 @@ queries and paths, and says on every run that it is for this machine only."""
 import pytest
 
 from engine import cli, insights, registry, usagelog
-from tests.engine.test_insights import A, Log, episodes, finds, thrash
+from tests.engine.test_insights import A, Log, episodes, finds
 from tests.engine.test_repoident import make_repo
 
 LOCAL_ONLY = ("LOCAL ONLY: this output contains queries and file paths from "

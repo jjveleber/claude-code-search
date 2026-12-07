@@ -301,7 +301,7 @@ def corrupt(reg):
         '["zqcanaryquery", "in", "a", "list"]',
         "17",
         "null",
-        "\x00\x01 zqcanarybinary \xff",
+        "\x00\x01 zqcanarybinary \udcff\udcfe",          # not UTF-8 on disk
         json.dumps({"v": 2, "type": "search", "ts": 5, "query": "zqcanary"}),
         json.dumps({"v": 2, "type": "zqcanarytype",
                     "ts": "2026-12-01T10:00:00.000Z"}),
