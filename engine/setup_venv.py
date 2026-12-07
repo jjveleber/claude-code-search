@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,9 +84,10 @@ def _req_hash() -> str:
     return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
 
 
-# WSL2 exposes an AMD GPU through /dev/dxg, and only the ROCm build of torch
-# can use it. Everywhere else the stock build is right: MPS on macOS, CUDA or
-# CPU on Linux. The pin is the build verified with the pinned transformers
+# WSL2 exposes the host GPU (of any vendor) through /dev/dxg. When it is an
+# AMD GPU, only the ROCm build of torch can use it, and a working system
+# ROCm (rocminfo listing a GPU) is how setup tells. Everywhere else the
+# stock build is right: MPS on macOS, CUDA or CPU on Linux. The pin is the build verified with the pinned transformers
 # and sentence-transformers; raise it only after a real index and search.
 ROCM_TORCH = "torch==2.11.0+rocm7.2"
 ROCM_INDEX = "https://download.pytorch.org/whl/rocm7.2"
@@ -95,12 +97,15 @@ def _rocm_usable() -> bool:
     """True if the system ROCm install sees a GPU. setup never installs
     ROCm itself (that needs sudo); see "GPU acceleration" in the README."""
     try:
-        out = subprocess.run(
-            ["rocminfo"], capture_output=True, text=True, timeout=30,
-            env={**os.environ, "HSA_ENABLE_DXG_DETECTION": "1"}).stdout
+        r = subprocess.run(
+            ["rocminfo"], capture_output=True, text=True, errors="replace",
+            timeout=30,
+            env={**os.environ, "HSA_ENABLE_DXG_DETECTION": "1"})
     except (OSError, subprocess.SubprocessError):
         return False
-    return "gfx" in out
+    # A GPU agent's device line, for example "  Name:    gfx1100".
+    return r.returncode == 0 and bool(
+        re.search(r"^\s*Name:\s+gfx\d", r.stdout, re.MULTILINE))
 
 
 def _torch_build() -> str:
@@ -146,9 +151,11 @@ def main() -> int:
         build = _torch_build()
         # A stock venv on a machine that can now use ROCm is rebuilt. A ROCm
         # venv is never swapped back: it also runs on CPU, so a failed probe
-        # must not cost a multi-GB download.
-        if venv_ok() and (build == "stock"
-                          or _read_marker() == _marker("rocm")):
+        # must not cost a multi-GB download, nor silently drop the user to
+        # CPU when a rebuild for new requirements meets a failed probe.
+        if "rocm" in (_read_marker() or ""):
+            build = "rocm"
+        if venv_ok() and _read_marker() == _marker(build):
             print("venv already up to date")
             return 0
         vdir = paths.venv_dir()
@@ -160,7 +167,8 @@ def main() -> int:
                   f"{MIN_PY[0]}.{MIN_PY[1]} to {MAX_PY[0]}.{MAX_PY[1]} "
                   "(for example python3.12) on PATH.", file=sys.stderr)
             return 1
-        if vdir.is_symlink() or vdir.exists():
+        stale = vdir.is_symlink() or vdir.exists()
+        if stale:
             # Not ok, so it is half-built, built by an interpreter pip cannot
             # use, or built for older requirements. Installing over it leaves
             # stale packages behind (an orphaned `kernels` from a newer
@@ -170,6 +178,11 @@ def main() -> int:
                       "uses the venv that must be rebuilt. Re-run "
                       "'code-search setup' when it is idle.", file=sys.stderr)
                 return 1
+        # The marker lives outside the venv. A stock marker is still valid
+        # during a rebuild to ROCm: left in place it would vouch for a
+        # half-built venv, or for a broken one if the rebuild fails.
+        paths.venv_ok_path().unlink(missing_ok=True)
+        if stale:
             print(f"Removing stale venv at {vdir} ...")
             if vdir.is_symlink():
                 vdir.unlink()       # never follow a link into someone's venv
@@ -184,12 +197,12 @@ def main() -> int:
         if build == "rocm":
             # Before the requirements, so pip keeps this torch instead of
             # resolving sentence-transformers' torch to the stock build.
-            print(f"AMD GPU with ROCm detected: installing {ROCM_TORCH} ...")
+            print(f"Installing the ROCm torch build ({ROCM_TORCH}) ...")
             rc = subprocess.run([pip, "install", ROCM_TORCH,
                                  "--index-url", ROCM_INDEX]).returncode
         elif os.path.exists("/dev/dxg"):
-            print("AMD GPU acceleration on WSL2 needs ROCm (rocminfo found "
-                  "no GPU): installing the default torch build. See \"GPU "
+            print("Installing the default torch build. If this machine has "
+                  "an AMD GPU, GPU acceleration needs ROCm: see \"GPU "
                   "acceleration\" in the README.")
         if rc == 0:
             rc = subprocess.run([pip, "install", "-r",
