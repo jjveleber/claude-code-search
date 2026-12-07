@@ -233,7 +233,7 @@ def test_canary_text_and_json_without_replay(home, capsys, monkeypatch):
     assert "code-search insights: %s to %s, 1 sessions, 52 searches, " \
            "58 episodes" % (FIRST_DAY, LAST_DAY) in out
     assert "Window: the last 30 days, rolling. Dates are UTC." in out
-    assert "Working as expected: 3 of 3 measures in range" in out
+    assert "Provisional ranges: 3 of 3 measures inside" in out
     assert "Identifier queries: 50% miss rate (n=24)" in out
     assert "Misses concentrate in: prod (100%), yaml (100%)" in out
     assert "Top result ignored, rank 3 or lower opened instead" in out
@@ -846,3 +846,93 @@ def test_mutation_fuzz_with_a_hostile_replay(home):
                                             lambda *a: answer)
                 text = insights.render_text(rep) + insights.render_json(rep)
                 assert "zq" not in text.lower(), (event["type"], path)
+
+# ---- second review round: text the daemon does not take -----------------------
+class _TargetRI:
+    """Stands in for RepoIndex inside a real Daemon object."""
+
+    def __init__(self):
+        self.queries = []
+
+    def count(self):
+        return 7
+
+    def search(self, query, n_results=5, all_files=False, use_bm25=False,
+               trace=None, replay_bm25=False):
+        self.queries.append(query)
+        trace.update(candidates=[{
+            "rank": 1, "path": "target.py" if query == "beta" else "no.py",
+            "start_line": 1, "end_line": 9, "returned": True,
+            "file_type": "prod", "lang": "python"}])
+        return []
+
+
+@pytest.fixture
+def real_daemon(home, monkeypatch):
+    """The daemon's own request handling, in this process: client.request
+    goes straight to Daemon.handle."""
+    from engine import daemon as daemon_mod
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    ri = d.indexes[home.repo_id] = _TargetRI()
+    d.answers = []
+
+    def request(payload, timeout=30.0):
+        resp = d.handle(payload)
+        if payload["cmd"] == "replay":
+            d.answers.append((payload["query"], resp))
+        return resp
+    monkeypatch.setattr(client, "request", request)
+    monkeypatch.setattr(client, "ensure_daemon", lambda: pytest.fail(
+        "insights must never start the daemon"))
+    yield d, ri
+    d.queue.stop()
+
+
+@pytest.mark.parametrize("text", ["", "x" * 4097], ids=["empty", "long"])
+def test_the_daemon_refuses_the_text_and_that_is_a_skip(home, real_daemon,
+                                                        text):
+    d, ri = real_daemon
+    replay = insights._daemon_replay()
+    assert replay(home.repo_id, text, False) == insights.SKIPPED
+    assert d.answers == [(text, {"ok": False, "error": "bad request"})]
+    assert replay(home.repo_id, "beta", False)[0]["path"] == "target.py"
+    assert ri.queries == ["beta"]
+
+
+@pytest.mark.parametrize("text", ["", "x" * 4097], ids=["empty", "long"])
+def test_empty_or_too_long_pattern_keeps_under_use_evaluated(
+        home, real_daemon, capsys, text):
+    """One thrash episode whose pattern the daemon would refuse must not
+    turn the finding into "not evaluated (replay unavailable)"."""
+    d, ri = real_daemon
+    log = Log(session=SESSION, repo=home.repo_id, family=home.family_id,
+              start=START)
+    log.session_start(0)
+    for i in range(22):
+        at = 1000 * (i + 1)
+        log.prompt(at, "P%d" % i)
+        log.grep(at + 5, text if i < 2 else "alpha")
+        log.glob(at + 6, "gamma" if i < 2 else "beta")
+        log.grep(at + 7, "delta")
+        log.edit(at + 20, "target.py")
+    write(log)
+    rc, out, err = run(capsys)
+    assert rc == 0 and err == ""
+    assert "not evaluated" not in out and "replay unavailable" not in out
+    assert ("  2 episodes left out: one of their calls cannot be replayed "
+            "as stored (a term was\n    removed at capture, or it is empty "
+            "or too long).") in out
+    assert "replay: 4 of 4 queries replayed, 1 excluded (not replayable " \
+           "as stored)" in out
+    assert_vocabulary(out)
+    # nothing the daemon refuses was sent
+    assert text not in [q for q, _ in d.answers]
+    assert all(resp["ok"] for _, resp in d.answers)
+    rc, out, err = run(capsys, "--json")
+    rep = json.loads(out)
+    assert rep["counts"]["unclear_reasons"]["replay_excluded"] == 2
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    under = [f for f in rep["findings"] if f["id"] == "under_use"][0]
+    assert under["values"]["evaluated"] is True
+    assert (under["values"]["n"], under["values"]["excluded"]) == (20, 2)

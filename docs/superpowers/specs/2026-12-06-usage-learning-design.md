@@ -858,16 +858,18 @@ no pattern confirmed gets the first reason that applies:
 
 | Reason | When | Effect on the under-use rate |
 |---|---|---|
-| `replay_unavailable` | the daemon gave no usable answer for a pattern: no daemon, `--no-replay`, an error answer, a timeout, still warming, or replay had stopped | the rate is **not evaluated**: `Under-use: not evaluated (replay unavailable)` |
+| `replay_unavailable` | the daemon gave no usable answer for a pattern: no daemon, `--no-replay`, an error answer other than `bad request`, a timeout, still warming, or replay had stopped | the rate is **not evaluated**: `Under-use: not evaluated (replay unavailable)` |
 | `repo_gone` | no worktree of the family can answer | leaves the denominator. `N episodes left out: their repo is no longer enabled or has no index.` (JSON `values.repo_gone`) |
 | `replay_cap` | a pattern was not sent: the cap or the time limit was reached | leaves the denominator. `N episodes left out: the replay limit was reached before them.` (JSON `values.capped`) |
-| `replay_excluded` | a pattern holds `<abs>` (below) | leaves the denominator. (JSON `values.excluded`) |
+| `replay_excluded` | a pattern cannot be replayed as stored: it holds `<abs>`, is empty, is longer than 4096 characters, or the daemon refused it as a `bad request` (below) | leaves the denominator. (JSON `values.excluded`) |
 | `thrash_not_confirmed` | every pattern was replayed and none returned `F` | counted as not under-use |
 
 So "not evaluated (replay unavailable)" is printed only when the daemon really did not
 answer. The 20-episode threshold applies to the denominator that is left. The replay line
 adds `, C not sent (replay limit reached)` when C > 0 distinct requests were not sent (JSON
-`replay.capped`); `replay.stopped` is null, `timeout`, `deadline` or `warming`.
+`replay.capped`); `replay.stopped` is null, `timeout`, `deadline` or `warming`. In
+`replay: N of M queries replayed`, M counts the requests that were sent: an item whose repo
+is gone was never sent, so it is not in M and uses none of the cap.
 
 **Text that holds `<abs>` is never replayed.** A stored search `query` or thrash pattern
 that contains `<abs>` had a term replaced at capture time (2.6), so it is not the text that
@@ -882,10 +884,19 @@ ran. Same rule as 5.2 step 4:
 - `replay_excluded` episodes leave the denominator of the under-use rate, and the 20-episode
   threshold applies to what is left. They do **not** make the rate "not evaluated": one such
   episode in the window would otherwise switch the measure off for 30 days. The finding
-  prints the count (`N episodes left out: a term was removed at capture, so they are not
-  replayed.`, JSON `values.excluded`).
-- The replay line adds `, K excluded (a term was removed at capture)` when K > 0, where K is
+  prints the count (`N episodes left out: one of their calls cannot be replayed as stored (a
+  term was removed at capture, or it is empty or too long).`, JSON `values.excluded`).
+- The replay line adds `, K excluded (not replayable as stored)` when K > 0, where K is
   the number of distinct stored texts skipped (JSON `replay.excluded`).
+
+**Empty and over-long text is never sent either.** The daemon's `replay` command takes a
+query of 1 to 4096 characters (4.7) and answers `bad request` otherwise. `grep "" file` is
+a real idiom and is stored as an empty pattern. A stored query or pattern that is empty or
+longer than 4096 characters (`REPLAY_MAX_TEXT`) is handled exactly like text that holds
+`<abs>`: not sent, counted in `replay.excluded`, reason `replay_excluded`. Should the daemon
+still answer `bad request` for a text, that answer is the same skip (the request counts in
+M, the text in K): it says something about the text, not about the daemon, so it never
+makes the rate "not evaluated".
 
 ### 4.4 Default output contract
 
@@ -931,10 +942,10 @@ code-search insights: 2026-12-06 to 2026-12-20, 14 sessions, 212 searches, 96 ep
 Window: the last 30 days, rolling. Dates are UTC.
 
 Health check (expected ranges are provisional: they come from a small
-  benchmark, not from real use, so no verdict goes beyond borderline)
-Working as expected: 3 of 3 measures in range
+  benchmark, not from real use)
+Provisional ranges: 2 of 3 measures inside
   hit rate               58%   expected at least 40%   ok
-  top-result hit rate     9%   expected at least 15%   borderline
+  top-result hit rate     9%   expected at least 15%   outside provisional range
   miss rate              31%   expected at most 40%    ok
   skip rate              35%   no expected range yet
 Note: hit rate counts opening a returned file, even a wrong one. Misses and unopened
@@ -1029,19 +1040,25 @@ reads MATCH order, which is path order. So step 10 does this, **after** `cmd_rep
    `top_result_hit_rate.min = round(E_top1 - 0.20, 2)`, each clamped to `[0.05, 0.95]`.
    `miss_rate.max` stays the placeholder `0.40`: miss rate is not the complement of hit rate
    (unopened exists), so it is not derived from the benchmark.
-4. `source` becomes `"hit_rate and top_result_hit_rate: eval/benchmarks/cpython.json unit eval, top 5, returned chunks only, <date>, <commit>, minus 0.20; miss_rate: placeholder"`.
+4. `source` becomes `"hit_rate and top_result_hit_rate: eval/benchmarks/cpython.json unit eval, top 5, returned chunks only, <hits> of <entries> hit and <top1> of <entries> at rank 1, <date>, <commit>, minus 0.20; miss_rate: placeholder"`,
+   where `<commit>` is the commit the eval ran at (it must contain the scoring of step 1).
 5. `provisional` stays `true` for v2.0.0.
 
-Result of the v2.0.0 run (2026-12-07, a clean copy of the cpython sandbox tree, 167,267
-chunks): 13 of 16 hit, 5 of 16 at rank 1, so `hit_rate.min = 0.61` and
-`top_result_hit_rate.min = 0.11`.
+Result of the v2.0.0 run (2026-12-07, at commit `59b8ade`, which holds the returned-only
+scoring of step 1; a clean copy of the cpython sandbox tree, 167,267 chunks): 13 of 16 hit,
+5 of 16 at rank 1, MRR 0.49, so `hit_rate.min = 0.61` and `top_result_hit_rate.min = 0.11`.
+An earlier run at `bf18f73`, which scored every candidate, gave the same counts.
 
 **A provisional range never says `OUT OF RANGE`.** The seeded minimum is likely too high
 for real use: behavioural hit rate also loses every answer read straight from the output
 and every unopened search, which the benchmark cannot, and the Wilson lower bound of 13/16
-is itself 0.57. So while `provisional` is true, a verdict that would be `OUT OF RANGE` is
-`borderline`, and the header says why: `Health check (expected ranges are provisional: they
-come from a small benchmark, not from real use, so no verdict goes beyond borderline)`.
+is itself 0.57. So while `provisional` is true, a value outside its range (whatever the
+interval says) gets one verdict of its own: `outside provisional range` in the text report,
+`"outside_provisional"` in JSON. `borderline` and `OUT OF RANGE` are never given against a
+provisional range. The header says why: `Health check (expected ranges are provisional:
+they come from a small benchmark, not from real use)`. A capped verdict is never counted as
+in range, and the summary line of the provisional case is a sentence of its own (below),
+so a report where every search missed cannot read "Working as expected".
 The seeded numbers stay; they become binding when a release sets `provisional` to false.
 
 **The ranges file is validated on load.** `load_ranges` raises (and the command takes the
@@ -1066,9 +1083,13 @@ eval cannot be run before release, or step 10 (b) is cut, the placeholders ship 
 - `OUT OF RANGE (low)`: there is a `min` and `high < min`.
   `OUT OF RANGE (high)`: there is a `max` and `low > max`.
 - `borderline`: `p` violates the bound but the interval still contains it.
+- With `provisional` true, the last two are replaced by `outside provisional range` (JSON
+  `outside_provisional`): `p` violates the bound.
 
 Summary line: `Working as expected: X of Y measures in range`, where Y counts measures with
-enough data and X counts `ok` and `borderline`. With none judged:
+enough data and X counts `ok` only (JSON `health.in_range`). With `provisional` true the
+line is `Provisional ranges: X of Y measures inside`, with the same X and Y; it never says
+"Working as expected". With none judged:
 `Not enough data yet: N scored searches, 50 needed`. Under an out-of-range miss rate, the
 "misses concentrate in" line from 4.3 is repeated when available.
 
@@ -1470,8 +1491,9 @@ Tests:
   inside `build_report` prints only the fixed sentence and exits 1.
 - `test_health.py`: range file shape (three measures, bounds in `[0, 1]` or null, at least
   one bound each, `min_samples` 50); `wilson` against known values; verdicts `ok`,
-  `borderline`, `OUT OF RANGE (low)`, `OUT OF RANGE (high)`, not enough data; skip rate
-  printed with no verdict; summary line counts; provisional note printed.
+  `borderline`, `OUT OF RANGE (low)`, `OUT OF RANGE (high)`, `outside provisional range`,
+  not enough data; skip rate printed with no verdict; summary line counts (only `ok` is in
+  range; all misses with provisional ranges gives 0 of 3); provisional note printed.
 - `test_episodes.py`: LOCAL ONLY line first and last; only failed and unclear labels shown;
   `--limit` respected.
 - `test_daemon.py` additions: `replay` returns ranked candidates without text, writes

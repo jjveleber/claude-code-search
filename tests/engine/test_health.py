@@ -46,8 +46,7 @@ def test_wilson_against_known_values(k, n, low, high):
 
 
 PROVISIONAL = ("Health check (expected ranges are provisional: they come "
-               "from a small\n  benchmark, not from real use, so no verdict "
-               "goes beyond borderline)")
+               "from a small\n  benchmark, not from real use)")
 
 
 def ranges(lo=0.40, hi=None, min_samples=50, provisional=False):
@@ -97,8 +96,8 @@ def test_verdict_borderline_when_the_interval_still_reaches_the_bound():
     hit = measure(rep, "hit_rate")
     assert hit["verdict"] == "borderline"
     assert hit["low"] < 0.40 < hit["high"]
-    # borderline counts as in range
-    assert (rep["health"]["in_range"], rep["health"]["judged"]) == (3, 3)
+    # borderline stays visible and is not counted as in range
+    assert (rep["health"]["in_range"], rep["health"]["judged"]) == (2, 3)
     assert "expected at least 40%   borderline" in insights.render_text(rep)
 
 
@@ -188,7 +187,7 @@ def test_provisional_note_and_bias_sentence_are_always_printed():
 
 def test_a_provisional_range_never_says_out_of_range():
     """The shipped ranges are seeded from a 16-prompt benchmark: until they
-    come from real use, the worst verdict is borderline."""
+    come from real use, a value outside one gets a verdict of its own."""
     for events in (searches(100, 20), searches(100, 20, 60)):
         final = insights.build_report(events, ranges())
         prov = insights.build_report(events, ranges(provisional=True))
@@ -196,20 +195,29 @@ def test_a_provisional_range_never_says_out_of_range():
                    for m in final["health"]["measures"])
         for a, b in zip(final["health"]["measures"],
                         prov["health"]["measures"]):
-            assert b["verdict"] == ("borderline" if a["verdict"].startswith(
-                "OUT OF RANGE") else a["verdict"])
+            assert b["verdict"] == (
+                "outside_provisional" if a["verdict"].startswith(
+                    "OUT OF RANGE") else a["verdict"])
         text = insights.render_text(prov)
         assert "OUT OF RANGE" not in text and PROVISIONAL in text
+        assert "Working as expected" not in text
+        assert "outside provisional range" in text
+        assert "outside_provisional" not in text
     # and the shipped file is provisional
     rep = insights.build_report(searches(100, 20, 60), insights.load_ranges())
     assert "OUT OF RANGE" not in insights.render_text(rep)
     assert [m["verdict"] for m in rep["health"]["measures"][:3]] == [
-        "borderline", "ok", "borderline"]
+        "outside_provisional", "ok", "outside_provisional"]
+    assert rep["health"]["in_range"] == 1
+    assert "Provisional ranges: 1 of 3 measures inside" in \
+        insights.render_text(rep)
 
 
 def test_seeding_source_says_what_was_scored():
     source = insights.load_ranges()["source"]
     assert "returned chunks only" in source and "placeholder" in source
+    assert "13 of 16" in source and "5 of 16" in source
+    assert "59b8ade" in source and "bf18f73" not in source
 
 
 BAD_RANGES = [
@@ -281,3 +289,40 @@ def test_unclear_episodes_are_never_failures():
     assert measure(rep, "miss_rate")["value"] == 0.0
     assert "Unclear episodes: 40. Review locally with: code-search " \
            "insights --episodes" in insights.render_text(rep)
+
+# ---- second review round ------------------------------------------------------
+def test_all_misses_with_provisional_ranges_is_not_working_as_expected():
+    """60 scored searches, every one a miss: no measure is counted as in
+    range and the summary is the provisional sentence."""
+    rep = insights.build_report(searches(60, 0, 60), ranges(provisional=True))
+    health = rep["health"]
+    assert (health["in_range"], health["judged"]) == (0, 3)
+    assert [m["verdict"] for m in health["measures"][:3]] == [
+        "outside_provisional"] * 3
+    text = insights.render_text(rep)
+    assert "Provisional ranges: 0 of 3 measures inside" in text
+    assert "Working as expected" not in text and "borderline" not in text
+    assert text.count("outside provisional range") == 3
+    assert "OUT OF RANGE" not in text
+    # the shipped file gives the same
+    text = insights.render_text(insights.build_report(
+        searches(60, 0, 60), insights.load_ranges()))
+    assert "Provisional ranges: 0 of 3 measures inside" in text
+    assert "Working as expected" not in text
+
+
+def test_provisional_summary_when_every_measure_is_inside():
+    rep = insights.build_report(searches(60, 60), ranges(provisional=True))
+    text = insights.render_text(rep)
+    assert "Provisional ranges: 3 of 3 measures inside" in text
+    assert "Working as expected" not in text
+
+
+def test_borderline_is_not_counted_as_in_range():
+    """Binding ranges: 36 of 100 hits against a minimum of 40% is
+    borderline. It stays visible and is not counted."""
+    rep = insights.build_report(searches(100, 36), ranges())
+    assert measure(rep, "hit_rate")["verdict"] == "borderline"
+    ok = sum(m["verdict"] == "ok" for m in rep["health"]["measures"])
+    assert rep["health"]["in_range"] == ok < rep["health"]["judged"]
+    assert "outside_provisional" in insights.VERDICTS

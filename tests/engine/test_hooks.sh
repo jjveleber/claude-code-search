@@ -188,18 +188,40 @@ CODE_SEARCH_HOME="$TMP/csh-none" PATH="$TMP/fakebin:$PATH" \
 [ ! -e "$TMP/csh-none" ] || fail "capture.sh created files on gate miss"
 [ ! -e "$TMP/python-started" ] || fail "capture.sh started python on gate miss"
 
-# Test 11: 50 gate misses finish in under 1 s
-T0=$(python3 -c 'import time; print(time.time())')
-i=0
-while [ "$i" -lt 50 ]; do
-    "$ROOT/hooks/capture.sh" < "$TMP/tool.json"
-    i=$((i + 1))
-done
-python3 -c "
-import sys, time
-took = time.time() - float(sys.argv[1])
-sys.exit(0 if took < 1.0 else 'too slow: %.2fs' % took)
-" "$T0" || fail "50 gate-miss calls took 1 s or more"
+# Test 11: a gate miss costs about what a bash script that does nothing
+# costs. Relative, so a slow runner does not fail it: N calls of capture.sh
+# against N calls of a no-op script, best of 3 rounds each. Starting python
+# on this path would cost several times more (Test 10 is the exact check
+# that it does not). The only absolute bound is a 5 s sanity bound.
+cat > "$TMP/noop.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$TMP/noop.sh"
+python3 - "$ROOT/hooks/capture.sh" "$TMP/noop.sh" "$TMP/tool.json" <<'PYEOF' \
+    || fail "a gate miss costs much more than a bash no-op"
+import subprocess
+import sys
+import time
+
+hook, noop, stdin = sys.argv[1:4]
+N = 100
+
+
+def total(cmd):
+    start = time.time()
+    for _ in range(N):
+        with open(stdin, "rb") as f:
+            subprocess.call([cmd], stdin=f)
+    return time.time() - start
+
+
+# the rounds alternate, so a busy moment hits both
+rounds = [(total(noop), total(hook)) for _ in range(3)]
+base, gate = min(r[0] for r in rounds), min(r[1] for r in rounds)
+if gate > 3 * base + 0.05 or gate > 5.0:
+    sys.exit("%d gate misses: %.3fs, %d no-ops: %.3fs" % (N, gate, N, base))
+PYEOF
 
 # Test 12: session start in an enabled repo records the session for the
 # caller pid and logs session_start, also when the watch fails. The venv
