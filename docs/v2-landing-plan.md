@@ -137,8 +137,24 @@ Phase A: land and harden
 - [ ] 4. Local-only guarantee (parallel with 5, 6, 7)
 - [ ] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel)
 - [ ] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel)
-- [ ] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel)
-- [ ] 7b. One-off cleanup of this machine's ten other v1 installs (after 6)
+- [x] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel).
+  PR #47 fixes #28 (review added: directory moved out of the repo was dropped on inotify,
+  symlink resolved to its target). Closed after verifying on `main`: #38, #40, #33, #35,
+  #30, #36, #37, #32 (#29 was already closed). PR #24 shows merged. Deleted the four
+  merged branches. #31 and #19 left open. #21 was already closed.
+- [x] 7b. One-off cleanup of this machine's ten other v1 installs (after 6). Done 2026-12-06.
+  No v1 hook or process remains; wa-creel is enabled and indexed (53 s on GPU); no `.venv`
+  touched; TIC-80's `.venv-code-search` deleted; nothing committed in other repos.
+  Before/after reports, the `.venv` report and the script: `~/.code-search/7b-cleanup-report/`.
+  Trash: `~/.code-search/trash/` (`code-search gc` empties entries older than 30 days).
+  Deviations: (1) the v1 Precision Protocol block was removed by its own markers before the
+  migration ran, because the migration's regex would have deleted the user's own text after
+  it in three repos (issue #52, not fixed, decision needed before release); (2) the nine
+  repos not on the enable list got `migrate.migrate()` directly instead of enable then
+  disable, to avoid indexing them for nothing. Left in place and reported: TIC-80
+  `hooks/test_pretool.sh` and its PreToolUse entry (not on the v1 list), a `search_code.py`
+  permission entry in PrivateBin, a prose mention of `search_code.py` in wa-creel's root
+  `CLAUDE.md`. The survey's "Precision Protocol text also in root CLAUDE.md" was not so.
 
 Phase B: learning
 - [ ] 8. Learning spec
