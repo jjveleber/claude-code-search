@@ -4,7 +4,7 @@ argument-hint: enable | disable [--purge] | status | reindex | gc | setup | doct
 ---
 
 Run the deterministic CLI and report its output. Do not perform any
-enable/disable/migration steps yourself — the CLI does everything.
+enable/disable/migration steps yourself: the CLI does everything.
 
 1. Run via Bash: `code-search $ARGUMENTS`
    (If `$ARGUMENTS` is empty, run `code-search status`.)
@@ -15,7 +15,7 @@ enable/disable/migration steps yourself — the CLI does everything.
 3. If the output mentions tracked files that were skipped, tell the user
    they can remove them with `git rm` when ready.
 4. If the command fails with a message about `code-search setup`, offer to
-   run `code-search setup` (it downloads several GB on first run — warn
+   run `code-search setup` (it downloads several GB on first run: warn
    the user before running it).
 5. For `tune`: set the Bash tool timeout to 600000 ms (replaying the
    logged queries can take minutes). It only proposes unless `--apply`
