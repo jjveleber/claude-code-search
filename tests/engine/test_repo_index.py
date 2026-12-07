@@ -152,3 +152,73 @@ def test_count_does_not_create_index_dir(tmp_path):
     ri = RepoIndex(tmp_path, idx)
     assert ri.count() == 0
     assert not idx.exists(), "count() created the index dir on a read path"
+
+
+def test_chroma_client_created_once_under_concurrent_access(tmp_path, monkeypatch):
+    # Search thread (count) and index worker both call _chroma() on a fresh
+    # index. Two clients for one path made chromadb drop the shared system:
+    # KeyError(<index path>) on the first real `code-search enable`.
+    import threading
+    import time
+    from engine import repo_index
+
+    created = []
+
+    def slow_client(path):
+        time.sleep(0.05)          # widen the check-then-create window
+        created.append(path)
+        return object()
+
+    monkeypatch.setattr(repo_index.chromadb, "PersistentClient", slow_client)
+    ri = repo_index.RepoIndex(tmp_path, tmp_path / "idx")
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(ri._chroma()))
+               for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(created) == 1
+    assert len({id(c) for c in got}) == 1
+
+
+def test_close_releases_index_so_purge_is_real(tmp_path):
+    # disable --purge = close() then rmtree(index_dir). A later RepoIndex on
+    # the same path in the same process must see an empty index, not the
+    # deleted one served from chromadb's per-path cache.
+    import shutil
+    from engine import repo_index
+
+    idx = tmp_path / "idx"
+    ri = repo_index.RepoIndex(tmp_path, idx)
+    col = ri._chroma().get_or_create_collection(repo_index.COLLECTION_NAME)
+    col.add(ids=["a"], documents=["x"], embeddings=[[0.1, 0.2, 0.3]])
+    assert ri.count() == 1
+    ri.close()
+    shutil.rmtree(idx)
+
+    ri2 = repo_index.RepoIndex(tmp_path, idx)
+    assert ri2.count() == 0
+    col2 = ri2._chroma().get_or_create_collection(repo_index.COLLECTION_NAME)
+    col2.add(ids=["b"], documents=["y"], embeddings=[[0.1, 0.2, 0.3]])
+    assert (idx / "chroma.sqlite3").exists()
+    ri2.close()
+
+
+def test_close_during_index_is_deferred_until_it_finishes(tmp_path):
+    # The daemon prunes a watch whose session pid is gone (always true after a
+    # bare `code-search enable`) and closes its RepoIndex while the first
+    # index job is still running. That close must wait for the job.
+    from engine import repo_index
+
+    ri = repo_index.RepoIndex(tmp_path, tmp_path / "idx")
+    with ri._in_use():
+        col = ri._chroma().get_or_create_collection(repo_index.COLLECTION_NAME)
+        ri.close()                       # arrives mid-job
+        assert ri._client is not None    # still usable by the running job
+        col.add(ids=["a"], documents=["x"], embeddings=[[0.1, 0.2, 0.3]])
+        assert col.count() == 1
+    assert ri._client is None            # closed once the job left
+    assert ri.count() == 1               # data persisted; reopens cleanly
+    ri.close()
+    assert ri._client is None

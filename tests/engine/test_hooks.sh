@@ -29,7 +29,9 @@ ERR=$(echo "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
 echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning"
 
 # Test 3: registered repo, venv.ok faked -> emits additionalContext JSON
-mkdir -p "$CODE_SEARCH_HOME"
+# (venv_ok() also requires the venv interpreter to exist, so fake that too)
+mkdir -p "$CODE_SEARCH_HOME/venv/bin"
+touch "$CODE_SEARCH_HOME/venv/bin/python3"
 python3 - <<EOF
 import hashlib, pathlib
 req = pathlib.Path("$ROOT/engine/requirements.txt").read_bytes()

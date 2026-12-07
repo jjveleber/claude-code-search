@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import chromadb
@@ -124,16 +125,25 @@ class RepoIndex:
         self.root = Path(root).resolve()
         self.index_dir = Path(index_dir)
         self._client = None
+        self._client_lock = threading.Lock()
+        self._users = 0            # index/search/count calls in flight
+        self._close_pending = False
         self._bm25 = None          # (BM25Okapi, id_list) or None
         self._bm25_loaded = False
         self._bm25_lock = threading.Lock()
 
     # -- plumbing -------------------------------------------------------
     def _chroma(self):
-        if self._client is None:
-            self.index_dir.mkdir(parents=True, exist_ok=True)
-            self._client = chromadb.PersistentClient(path=str(self.index_dir))
-        return self._client
+        # Locked: a search thread (count) and the index worker reach here
+        # together on a fresh index. Two PersistentClients for one path share
+        # a refcounted chromadb system; the discarded one releases it when
+        # collected and the survivor then fails with KeyError(<index path>).
+        with self._client_lock:
+            if self._client is None:
+                self.index_dir.mkdir(parents=True, exist_ok=True)
+                self._client = chromadb.PersistentClient(
+                    path=str(self.index_dir))
+            return self._client
 
     def invalidate_caches(self):
         with self._bm25_lock:   # same lock as _load_bm25: no torn interleave
@@ -141,8 +151,48 @@ class RepoIndex:
             self._bm25_loaded = False
 
     def close(self):
-        self._client = None
+        # Really close chromadb, not just drop the reference: it caches one
+        # system per path, so after `disable --purge` deletes the index dir a
+        # re-enable in the same daemon would keep serving the deleted files
+        # through open handles and never write the new index to disk.
+        #
+        # Deferred while an index or search is in flight: the daemon closes a
+        # RepoIndex as soon as its last session pid is gone (always the case
+        # after a bare `code-search enable`), and that must not pull chromadb
+        # out from under the first index job still running on it.
+        with self._client_lock:
+            if self._users:
+                self._close_pending = True
+                client = None
+            else:
+                client, self._client = self._client, None
+        self._close_client(client)
         self.invalidate_caches()
+
+    @staticmethod
+    def _close_client(client):
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception as e:
+            print(f"[repo-index] close failed: {type(e).__name__}: {e}",
+                  flush=True)
+
+    @contextmanager
+    def _in_use(self):
+        with self._client_lock:
+            self._users += 1
+        try:
+            yield
+        finally:
+            client = None
+            with self._client_lock:
+                self._users -= 1
+                if self._users == 0 and self._close_pending:
+                    self._close_pending = False
+                    client, self._client = self._client, None
+            self._close_client(client)
 
     def _git_files(self) -> list[str]:
         """Return tracked files plus untracked non-ignored files."""
@@ -170,6 +220,10 @@ class RepoIndex:
 
     # -- index ----------------------------------------------------------
     def index(self, use_bm25: bool = False) -> dict:
+        with self._in_use():
+            return self._index(use_bm25)
+
+    def _index(self, use_bm25: bool) -> dict:
         client = self._chroma()
 
         tracked_files = self._git_files()
@@ -319,10 +373,11 @@ class RepoIndex:
     def count(self) -> int:
         if not self.index_dir.exists():
             return 0   # never materialize the index dir on a read path
-        try:
-            return self._chroma().get_collection(COLLECTION_NAME).count()
-        except Exception:
-            return 0
+        with self._in_use():
+            try:
+                return self._chroma().get_collection(COLLECTION_NAME).count()
+            except Exception:
+                return 0
 
     # -- search ---------------------------------------------------------
     def _load_bm25(self):
@@ -347,6 +402,10 @@ class RepoIndex:
         return self._bm25
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False):
+        with self._in_use():
+            return self._search(query, n_results, all_files, use_bm25)
+
+    def _search(self, query, n_results, all_files, use_bm25):
         client = self._chroma()
         try:
             collection = client.get_collection(name=COLLECTION_NAME)

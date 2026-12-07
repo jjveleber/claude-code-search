@@ -71,6 +71,13 @@ def _fake_run(returncode_for_pip):
     return run
 
 
+@pytest.fixture(autouse=True)
+def supported_interpreters(monkeypatch):
+    """Default: every interpreter probes as supported. Version tests override."""
+    monkeypatch.setattr(setup_venv, "_py_version", lambda exe: (3, 12))
+    monkeypatch.setattr(setup_venv, "_pick_python", lambda: "python3.12")
+
+
 def test_main_writes_marker_on_pip_success(monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", _fake_run(0))
     assert setup_venv.main() == 0
@@ -96,3 +103,66 @@ def test_main_skips_build_when_already_ok(monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", boom)
     assert setup_venv.main() == 0
     assert "already up to date" in capsys.readouterr().out
+
+
+# --- interpreter selection: tree-sitter-languages has no wheels past 3.12 ---
+
+def test_supported_range():
+    assert setup_venv._supported((3, 9)) and setup_venv._supported((3, 12))
+    assert not setup_venv._supported((3, 8))
+    assert not setup_venv._supported((3, 13))
+    assert not setup_venv._supported(None)
+
+
+def test_pick_python_falls_back_to_supported_on_path(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(setup_venv.sys, "version_info", (3, 14, 0))
+    monkeypatch.setattr(setup_venv.shutil, "which",
+                        lambda n: "/x/python3.11" if n == "python3.11" else None)
+    monkeypatch.setattr(setup_venv, "_py_version", lambda exe: (3, 11))
+    assert setup_venv._pick_python() == "/x/python3.11"
+
+
+def test_pick_python_none_when_nothing_supported(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(setup_venv.sys, "version_info", (3, 14, 0))
+    monkeypatch.setattr(setup_venv.shutil, "which", lambda n: None)
+    assert setup_venv._pick_python() is None
+
+
+def test_main_fails_clearly_without_supported_python(monkeypatch, capsys):
+    monkeypatch.setattr(setup_venv, "_pick_python", lambda: None)
+
+    def boom(*a, **k):
+        raise AssertionError("must not build a venv with no interpreter")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert setup_venv.main() == 1
+    assert "No supported Python" in capsys.readouterr().err
+    assert not paths.venv_ok_path().exists()
+
+
+def test_main_rebuilds_stale_venv_from_scratch(monkeypatch, capsys):
+    # A venv without a matching marker (failed first run, unsupported
+    # interpreter, or older requirements) is rebuilt, never installed over.
+    _fake_venv_python()
+    stale = paths.venv_dir() / "stale-package"
+    stale.write_text("x")
+    paths.venv_ok_path().write_text("hash-of-older-requirements")
+    monkeypatch.setattr(subprocess, "run", _fake_run(0))
+    assert setup_venv.main() == 0
+    assert not stale.exists()
+    assert paths.venv_python().exists()
+    assert setup_venv.venv_ok() is True
+
+
+# --- requirements: the model stack must be pinned ---
+
+def test_model_stack_is_pinned_exactly():
+    # An unpinned transformers upgrade broke CodeRankEmbed on a fresh install
+    # (AttributeError: get_extended_attention_mask). Exact pins only.
+    lines = [l.strip() for l in setup_venv.REQUIREMENTS.read_text().splitlines()
+             if l.strip() and not l.startswith("#")]
+    for pkg in ("transformers", "sentence-transformers", "chromadb"):
+        match = [l for l in lines if l.split("==")[0] == pkg]
+        assert match and "==" in match[0], f"{pkg} must be pinned with =="
