@@ -4,7 +4,7 @@ Semantic code search for Claude Code. Install once as a plugin — Claude can th
 
 ## Prerequisites
 
-- Python 3.12
+- Python 3.10, 3.11 or 3.12 on `PATH` (for example `python3.12`). `code-search setup` builds the venv with the running `python3` if it is in that range, otherwise with the newest `python3.12`, `python3.11` or `python3.10` it finds. Python 3.13 and newer are not supported yet (a dependency has no wheels for them).
 - A git repository (the indexer uses `git ls-files`)
 
 ## Install
@@ -32,6 +32,31 @@ Then, per repo you want indexed:
 ```
 
 This registers the repo centrally and queues the first index build. Nothing is written into the repo itself.
+
+## GPU acceleration
+
+Embedding runs on a GPU when the torch build in the central venv can use one, otherwise on CPU. `code-search setup` picks the torch build for the machine:
+
+| Machine | torch build | Device | Status |
+|---|---|---|---|
+| WSL2 with an AMD GPU and ROCm installed | ROCm (`torch==2.11.0+rocm7.2`) | the AMD GPU | verified (RX 7900 XT) |
+| macOS (Apple Silicon) | default | MPS expected | untested |
+| Linux or WSL2 with an NVIDIA GPU | default | CUDA expected | untested |
+| native Linux with an AMD GPU | default | CPU | the ROCm build is not selected here yet |
+| anything else | default | CPU | |
+
+**AMD GPU on WSL2.** `setup` installs the ROCm build of torch only when `/dev/dxg` exists and `HSA_ENABLE_DXG_DETECTION=1 rocminfo` exits 0 and lists a GPU (a line like `Name: gfx1100`). ROCm itself is a system prerequisite: `setup` never runs `sudo` and never installs system packages.
+
+The one configuration verified is Ubuntu 24.04.2 LTS (noble) on WSL2 with an AMD Radeon RX 7900 XT, ROCm 7.2. These are the commands that were run on that machine (from its apt history), with `amdgpu-install_7.2.70200-1_all.deb` downloaded from AMD's repository (`https://repo.radeon.com/amdgpu-install/7.2/ubuntu/noble/`) into the current directory:
+
+```bash
+sudo apt install -y ./amdgpu-install_7.2.70200-1_all.deb
+sudo apt-get install -y rocm hsa-runtime-rocr4wsl-amdgpu
+```
+
+`hsa-runtime-rocr4wsl-amdgpu` is the WSL runtime that lets `rocminfo` see the GPU. Any other setup (another Ubuntu release, distro, GPU or ROCm version) is untested: follow AMD's [ROCm on WSL documentation](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installryz/wsl/howto_wsl.html).
+
+Then check that `HSA_ENABLE_DXG_DETECTION=1 rocminfo` shows your GPU, and run `code-search setup`. If the venv was already built with the default torch, `setup` rebuilds it with the ROCm build (a download of about 6 GB). Only an explicit `code-search setup` switches builds: `enable` and normal use never trigger that rebuild on their own. Without usable ROCm, `setup` installs the default torch. A venv built with the ROCm build stays on it across later rebuilds (it also runs on CPU); to go back to the default build, delete `~/.code-search/venv` and run `code-search setup`.
 
 ## Usage
 
@@ -103,7 +128,7 @@ Releases are tagged as `vX.Y.Z` (e.g., `v2.0.0`). As of v2.0.0 the tool is distr
 
 1. `git ls-files` enumerates all tracked files (respects `.gitignore` automatically)
 2. Each file is split into ~60-line chunks with 10-line overlap, breaking at blank lines to keep functions intact
-3. Chunks are embedded using a model chosen by language: UniXcoder for systems languages (C/C++/Rust/Go/…), GraphCodeBERT for web/scripting, CodeBERT for config-only repos — no API key required, runs fully offline. Uses Apple MPS or AMD ROCm (auto-detected via `/dev/dxg` on WSL2) when available; otherwise CPU.
+3. Chunks are embedded with one model for every language, [`nomic-ai/CodeRankEmbed`](https://huggingface.co/nomic-ai/CodeRankEmbed). No API key required, runs fully offline. The model runs on the GPU when torch can use one (see GPU acceleration above); otherwise CPU.
 4. On re-index, only chunks whose content has changed (SHA-256 hash comparison) are re-embedded
 5. `code-search search` queries the vector DB (and BM25 corpus if present) and merges overlapping result chunks before printing
 
