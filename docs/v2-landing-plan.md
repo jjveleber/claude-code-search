@@ -309,10 +309,11 @@ Per repo, in this order:
    text in `CLAUDE.md` and `.claude/CLAUDE.md`. Move files to
    `~/.code-search/trash/<repo>/`, do not delete them. Edit settings and markdown in place,
    keeping everything that is not v1 code-search.
-4. `.venv`: delete it only when it is provably there for code-search alone: the repo tracks
-   no Python project files (`requirements*.txt`, `pyproject.toml`, `setup.py`, `Pipfile`)
-   and nothing else in the repo references `.venv`. Otherwise leave it and list it.
-   Venvs are reproducible, so this is the one place deletion is allowed.
+4. `.venv`: **never delete it, and never uninstall packages from it.** The project may be
+   using it. Report only: size, whether the repo tracks Python project files
+   (`requirements*.txt`, `pyproject.toml`, `setup.py`, `Pipfile`), and which installed
+   packages are not code-search dependencies. That gives the user what they need to decide.
+   The only venv deleted is TIC-80's `.venv-code-search`, which v1 created for itself.
 5. Record `git status --short` after, and list exactly what changed.
 
 Enable list: `~/projects/wa-creel` only (active project, main WSL2 dogfood source), plus
@@ -331,7 +332,7 @@ Done when: no v1 hook remains in any of the ten repos, no v1 process runs,
 
 Left for the user, listed in the step 12 hand-off:
 
-- Any `.venv` that was not provably code-search-only.
+- Every old `.venv` (about 100 GB in total), with the per-repo report from item 4.
 - `git rm` plus push for the committed install files in `api-gateway-hub` and
   `eventstream-api`.
 - Committing the cleanup's edits in each repo.
