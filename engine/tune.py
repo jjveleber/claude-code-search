@@ -29,7 +29,7 @@ MAX_SESSION_SHARE = 0.40      # of the items, from one session
 BOOTSTRAP_N = 5000
 ALPHA = 0.025                 # one-sided, shared by all challengers
 MAX_ITEMS = 300               # the newest items are replayed, no more
-MAX_QUERY_CHARS = 4096        # the daemon's `replay` refuses a longer query
+MAX_QUERY_CHARS = insights.REPLAY_MAX_TEXT   # `replay` refuses a longer one
 
 WEIGHTS = (0.5, 1.0, 2.0)
 N_RESULTS = 5
@@ -39,7 +39,7 @@ REPLAY_DEADLINE_S = 600.0     # all replays of one run together
 PROGRESS_EVERY_S = 10.0
 MAX_DAYS = 3650
 BM25_UNAVAILABLE = "bm25_unavailable"
-SKIPPED = "skipped"           # the daemon refused this one query
+SKIPPED = insights.SKIPPED    # the daemon refused this one query
 
 INTERNAL_ERROR = "code-search tune: internal error, no result produced"
 
