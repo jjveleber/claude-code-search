@@ -206,7 +206,11 @@ Phase B: learning
   enabled with `--bm25` now searches with BM25 by default.
 
 Phase C: release
-- [ ] 12. Prepare v2.0.0, hand to the user for sign-off
+- [x] 12. Prepare v2.0.0, hand to the user. Prepared, not tagged: `plugin.json` is 2.0.0;
+  README checked against the code (install, local-only guarantee, learning commands,
+  upgrade from v1 with the issue #52 warning, keep `~/.code-search` out of dotfile sync and
+  backups); release notes drafted in `docs/release-notes-v2.0.0.md`, leading with the
+  breaking change. The tag and the release are the user's to make.
 - [ ] 13. User installs on the work Mac
 
 ## Phase A: land and harden

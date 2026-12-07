@@ -1,6 +1,6 @@
 # code-search
 
-Semantic code search for Claude Code. Install once as a plugin — Claude can then find relevant code by natural language query instead of grep/glob, in any repo you enable.
+Semantic code search for Claude Code. Install once as a plugin: Claude can then find relevant code by natural language query instead of grep/glob, in any repo you enable.
 
 ## Prerequisites
 
@@ -17,7 +17,7 @@ Install the plugin (loads it for the current Claude Code session):
 claude --plugin-dir /path/to/claude-code-search
 ```
 
-This works today from a local clone. A marketplace listing (`/plugin marketplace add ...` + `/plugin install code-search@...`) is the intended distribution route once this repo publishes a `.claude-plugin/marketplace.json` catalog — not yet available.
+This works today from a local clone. A marketplace listing (`/plugin marketplace add ...` + `/plugin install code-search@...`) is the intended distribution route once this repo publishes a `.claude-plugin/marketplace.json` catalog (not yet available).
 
 Once the plugin is loaded, bootstrap the central venv:
 
@@ -25,7 +25,7 @@ Once the plugin is loaded, bootstrap the central venv:
 code-search setup
 ```
 
-This installs the shared dependencies (chromadb, sentence-transformers/torch, watchdog, etc.) into `~/.code-search/venv` — several GB on first run, so expect it to take a few minutes. You can skip this step and let the first `code-search enable` run it for you instead.
+This installs the shared dependencies (chromadb, sentence-transformers/torch, watchdog, etc.) into `~/.code-search/venv`: several GB on first run, so expect it to take a few minutes. You can skip this step and let the first `code-search enable` run it for you instead.
 
 Then, per repo you want indexed:
 
@@ -76,7 +76,7 @@ Returns the top 5 most relevant code chunks with file paths and line numbers.
 
 A `SessionStart` hook handles the rest automatically: it registers/watches the current repo with the central daemon, triggers a catch-up incremental index if files changed since last session, and injects the Precision Protocol (the "search before grep" rule) into context. There is nothing to start or stop manually.
 
-**Git worktrees** are auto-enabled: the first session in a worktree of an already-enabled repo registers that worktree with its own index, seeded by cloning the main worktree's index and then catch-up indexing — so it's ready in seconds instead of a full rebuild.
+**Git worktrees** are auto-enabled: the first session in a worktree of an already-enabled repo registers that worktree with its own index, seeded by cloning the main worktree's index and then catch-up indexing, so it's ready in seconds instead of a full rebuild.
 
 **BM25 hybrid search** is opt-in per repo. Enable it at registration time:
 
@@ -92,9 +92,9 @@ Doctor is not read-only. It starts the daemon if it is not running, and it loads
 
 ## Data
 
-Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARCH_HOME`): the shared venv, the repo registry, per-repo/per-worktree indexes, daemon state, and logs. Enabled repos are otherwise untouched — no files, no `.gitignore` edits, no local settings.
+Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARCH_HOME`): the shared venv, the repo registry, per-repo/per-worktree indexes, daemon state, and logs. Enabled repos are otherwise untouched: no files, no `.gitignore` edits, no local settings.
 
-> **Dotfile sync warning:** if you sync your home directory (chezmoi, a dotfiles repo, etc.), exclude `~/.code-search` — it holds multi-gigabyte venvs and machine-local indexes/sockets that should not travel between machines.
+> **Keep `~/.code-search` out of dotfile sync and backups.** If you sync your home directory (chezmoi, a dotfiles repo, a cloud drive) or back it up (Time Machine, a backup agent), exclude `~/.code-search`. It holds multi-gigabyte venvs and machine-local indexes and sockets that should not travel between machines. It also holds the index of your code and the usage log (search queries and file paths, see below), which are meant to stay on this machine only.
 
 ## What is recorded
 
@@ -112,7 +112,7 @@ Not guaranteed: search queries and `grep`, `Glob` and `find` patterns are stored
 
 The log rotates at 10 MiB and keeps nine old files (about 100 MiB in all). To turn recording off, put `{"capture": false}` in `~/.code-search/config.json`; it takes effect at once, for searches and for hooks, also in sessions that are already running. `code-search disable` stops recording for that repo the same way. To delete what was recorded, remove `~/.code-search/logs/search_usage.jsonl*` at any time; that is always safe. `code-search disable --purge` does not remove a repo's events from the log. When a hook fails, it adds one line to `~/.code-search/logs/capture_errors.log`: the time, the exception type and the code location, never the message or any payload. That file stops growing at a fixed size and is also safe to delete.
 
-The hooks need Claude Code 2.1.337 or later.
+The hooks need a Claude Code version with exec-form hooks (see Prerequisites). Checked on Claude Code 2.1.337.
 
 ## Is it working?
 
@@ -208,11 +208,20 @@ The old per-repo install (five scripts copied into the repo root, a local `.venv
 ```
 
 `enable` detects the old install, kills any leftover watcher/server processes, and cleans up:
-- Untracked old artifacts (`index_project.py`, `chroma_db/`, `.venv-code-search/`, pid/log files, etc.) are moved — not deleted — to `~/.code-search/trash/<repo_id>/` as a backup.
+- Untracked old artifacts (`index_project.py`, `chroma_db/`, `.venv-code-search/`, pid/log files, etc.) are moved (not deleted) to `~/.code-search/trash/<repo_id>/` as a backup. `code-search gc` empties trash entries older than 30 days.
 - Git-tracked copies of the old scripts are **skipped**, not touched; `enable` prints them so you can `git rm` them yourself.
 - The Precision Protocol block is stripped from `.claude/CLAUDE.md`, the old hook entries are removed from `.claude/settings.local.json`, and the tool-specific lines are removed from `.gitignore`.
 
 The repo is then registered centrally and a fresh index is built.
+
+> **Before migrating, check `.claude/CLAUDE.md`.** Known issue ([#52](https://github.com/jjveleber/claude-code-search/issues/52)): when the v1 Precision Protocol block is not followed by another `## ` heading, the cleanup removes everything from the block's heading to the end of the file, including text of your own that comes after it. If you have your own text below that block, move it above the block, or delete the block by hand (from `<!-- code-search:start -->` to `<!-- code-search:end -->`), before you run `enable`. Tracked files can be restored with `git checkout`; an untracked `.claude/CLAUDE.md` cannot.
+
+What changes in behaviour when you upgrade:
+
+- The v1 scripts (`search_code.py`, `index_project.py`, `watch_index.py`, `chunker.py`, `search_server.py`) and `install.sh` no longer exist. Searching is `code-search search "<query>"`.
+- A repo enabled with `--bm25` searches with BM25 by default; no `--bm25` flag is needed per search.
+- Enabled repos get a local usage log (see What is recorded). It can be turned off.
+- The v1 per-repo `.venv` or `.venv-code-search` is not used any more. `enable` moves an untracked `.venv-code-search/` to the trash; it never touches a `.venv`.
 
 ## Uninstall
 
@@ -245,7 +254,7 @@ Releases are tagged as `vX.Y.Z` (e.g., `v2.0.0`). As of v2.0.0 the tool is distr
 
 An evaluation framework in `eval/` measures search quality at two levels:
 
-- **Unit eval** — scores search results against known expected files, no Claude needed
-- **Integration eval** — compares Claude Code sessions with and without search enabled, measuring navigation behavior
+- **Unit eval**: scores search results against known expected files, no Claude needed. This is the part that works with v2, and the source of the provisional health ranges.
+- **Integration eval**: compares Claude Code sessions with and without search enabled. Not yet ported to v2: it still expects the v1 scripts.
 
 See [`eval/README.md`](eval/README.md) for usage details.
