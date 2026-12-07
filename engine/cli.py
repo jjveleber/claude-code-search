@@ -14,8 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from engine import (client, migrate, offline, paths, registry, repoident,
-                    setup_venv)
+from engine import (client, insights, migrate, offline, paths, registry,
+                    repoident, setup_venv)
 
 
 def _ensure_setup() -> bool:
@@ -530,6 +530,17 @@ def cmd_doctor(args) -> int:
     return 1 if failed else 0
 
 
+def cmd_insights(args) -> int:
+    """Usage report from the local log. Read-only and local: it never starts
+    the daemon and sends nothing anywhere. Any failure prints one fixed
+    sentence: a traceback or an exception text could quote the log."""
+    try:
+        return insights.run(args)
+    except Exception:
+        print(insights.INTERNAL_ERROR, file=sys.stderr)
+        return 1
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="code-search")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -553,12 +564,20 @@ def main(argv=None) -> int:
     sub.add_parser("setup")
     drp = sub.add_parser("doctor")
     drp.add_argument("--json", action="store_true")
+    ip = sub.add_parser("insights")
+    ip.add_argument("--repo", action="store_true")
+    ip.add_argument("--days", type=int, default=30)
+    ip.add_argument("--json", action="store_true")
+    ip.add_argument("--no-replay", action="store_true")
+    ip.add_argument("--episodes", action="store_true")
+    ip.add_argument("--limit", type=int, default=20)
 
     args = p.parse_args(argv)
     return {"search": cmd_search, "enable": cmd_enable,
             "disable": cmd_disable, "status": cmd_status,
             "reindex": cmd_reindex, "gc": cmd_gc,
-            "setup": cmd_setup, "doctor": cmd_doctor}[args.cmd](args)
+            "setup": cmd_setup, "doctor": cmd_doctor,
+            "insights": cmd_insights}[args.cmd](args)
 
 
 if __name__ == "__main__":

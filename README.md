@@ -114,6 +114,32 @@ The log rotates at 10 MiB and keeps nine old files (about 100 MiB in all). To tu
 
 The hooks need Claude Code 2.1.337 or later.
 
+## Is it working?
+
+`code-search insights` reads the usage log and reports how search is doing on this machine. It is about the tool, not about your code: the report holds counts, rates and fixed labels only. It never shows a query, a file path, a repo name, a pattern or an id.
+
+```bash
+code-search insights              # all enabled repos, last 30 days
+code-search insights --repo       # only the repo of the current directory
+code-search insights --days 7
+code-search insights --json       # the same report as one JSON object
+code-search insights --no-replay  # do not ask the daemon to re-run queries
+```
+
+What it prints:
+
+- **Health check.** Hit rate (a returned file was opened or edited), top-result hit rate, and miss rate (Claude searched again, grepped for the same term, or edited a file the search did not return), each compared with the expected range shipped in `engine/health_ranges.json`. A measure is `ok`, `borderline` (outside the range, but too few searches to be sure), or `OUT OF RANGE`. Below 50 scored searches it says `not enough data` and judges nothing. The ranges are provisional in v2.0.0. Skip rate (Claude located code without searching) is shown without a verdict.
+- **Findings**, each with a likely cause, once there is enough data for it: miss rate for identifier-style against natural-language queries, where misses concentrate (by language and file type), how often the top result was passed over, under-use (several greps with changing terms where a search would have found the edited file), likely over-use, and the median number of locating calls before the first edit.
+- **Capture check.** Whether hook events and search records are arriving and can be tied together.
+
+How to read it: hit rate counts opening a returned file even when it was the wrong one, and misses and unopened results include answers Claude read straight from the search output. An episode that cannot be judged is labelled `unclear` and is never counted as a failure.
+
+For the under-use check and the BM25 comparison, `insights` asks the daemon to run logged queries again (`replay`) when a daemon is already running. It never starts one, and replay writes nothing. Without a daemon those lines read "not evaluated".
+
+`insights` is read-only and local. It opens no network connection, writes no file, and has no export option.
+
+**Episode review.** `code-search insights --episodes` (with `--repo`, `--days N`, `--limit N`, default 20) prints the failed and unclear episodes in full: each query, each returned file, and what Claude did next. It is the one view that shows queries and file paths. It is meant for you, or a Claude session on the same machine, to read and work out why an episode went wrong. Its first and last lines say so: the output is for local use only and must not be copied off the machine.
+
 ## Network use
 
 Your code, your queries, and the index never leave the machine. The tool uses the network for two things and nothing else:

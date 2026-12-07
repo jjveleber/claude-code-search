@@ -1,0 +1,11 @@
+{
+  "release": "2.0.0",
+  "provisional": true,
+  "source": "placeholder; see docs/superpowers/specs/2026-12-06-usage-learning-design.md 4.5",
+  "min_samples": 50,
+  "measures": {
+    "hit_rate":            {"min": 0.40, "max": null},
+    "top_result_hit_rate": {"min": 0.15, "max": null},
+    "miss_rate":           {"min": null, "max": 0.40}
+  }
+}

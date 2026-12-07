@@ -20,6 +20,7 @@ from engine import usagelog
 COLLECTION_NAME = "project_code"
 RRF_K = 60
 CHROMA_MAX_BATCH = 5000
+REPLAY_BM25_MAX_CHUNKS = 50000   # replay builds no in-memory BM25 above this
 _DOC_LANGS = frozenset({"restructuredtext", "markdown"})
 
 
@@ -141,6 +142,7 @@ class RepoIndex:
         self._bm25 = None          # (BM25Okapi, id_list) or None
         self._bm25_loaded = False
         self._bm25_lock = threading.Lock()
+        self._replay_bm25 = None   # in-memory BM25 for replay only
 
     # -- plumbing -------------------------------------------------------
     def _chroma(self):
@@ -165,6 +167,7 @@ class RepoIndex:
         with self._bm25_lock:   # same lock as _load_bm25: no torn interleave
             self._bm25 = None
             self._bm25_loaded = False
+            self._replay_bm25 = None
 
     def close(self):
         # Really close chromadb, not just drop the reference: it caches one
@@ -426,15 +429,37 @@ class RepoIndex:
             self._bm25_loaded = True   # flag LAST: corpus is fully built now
         return self._bm25
 
+    def _load_replay_bm25(self, collection):
+        """BM25 over the collection's stored documents, for replay when no
+        bm25_corpus.json exists. Memory only: nothing is written, and the
+        cache a real search uses (_bm25) is never touched."""
+        with self._bm25_lock:
+            if self._replay_bm25 is None:
+                if collection.count() > REPLAY_BM25_MAX_CHUNKS:
+                    raise ReplayBM25Unavailable("index too large")
+                try:
+                    from rank_bm25 import BM25Okapi
+                except ImportError as e:
+                    raise ReplayBM25Unavailable(str(e))
+                got = collection.get(include=["documents"])
+                self._replay_bm25 = (BM25Okapi(
+                    [_tokenize_for_bm25(d or "") for d in got["documents"]]),
+                    got["ids"])
+            return self._replay_bm25
+
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
-               trace=None):
+               trace=None, replay_bm25=False):
         """When `trace` is a dict it is filled with what the search did
         (candidates in fused order, bm25_active, n_candidates, filter) for
-        the usage log. The return value is the same either way."""
+        the usage log. The return value is the same either way.
+        `replay_bm25` (replay only): with use_bm25 and no corpus on disk,
+        fuse an in-memory BM25 instead of searching semantic-only."""
         with self._in_use():
-            return self._search(query, n_results, all_files, use_bm25, trace)
+            return self._search(query, n_results, all_files, use_bm25, trace,
+                                replay_bm25)
 
-    def _search(self, query, n_results, all_files, use_bm25, trace=None):
+    def _search(self, query, n_results, all_files, use_bm25, trace=None,
+                replay_bm25=False):
         client = self._chroma()
         try:
             collection = client.get_collection(name=COLLECTION_NAME)
@@ -484,6 +509,8 @@ class RepoIndex:
                                results["documents"][0][i], m.get("file_type", ""))
 
         loaded = self._load_bm25() if use_bm25 else None
+        if use_bm25 and loaded is None and replay_bm25:
+            loaded = self._load_replay_bm25(collection)
         bm25, id_list = loaded if loaded is not None else (None, [])
         bm25_ids, bm25_scores = [], []
         if bm25 is not None and id_list:
@@ -557,4 +584,8 @@ class RepoIndex:
 
 
 class IndexMissingError(Exception):
+    pass
+
+
+class ReplayBM25Unavailable(Exception):
     pass

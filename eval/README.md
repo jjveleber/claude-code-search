@@ -8,9 +8,10 @@ Two-layer evaluation for `claude-code-search`.
 Tests search quality against known expected files.
 
 ```bash
-# First run unit eval to see baseline search quality
-source .venv/bin/activate
-python eval/eval.py unit
+# The repo under test must be enabled and indexed (run `code-search enable` in it).
+# Results come from the search daemon, in relevance order.
+python3 eval/eval.py unit
+python3 eval/eval.py unit --benchmark eval/benchmarks/cpython.json --repo-path /path/to/cpython
 ```
 
 Results are saved to `eval/results/`. Add expected files to `eval/benchmarks/llvm.json` via `eval.py promote` (see Integration workflow below).

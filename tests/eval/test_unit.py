@@ -4,28 +4,78 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from eval.unit import parse_search_output, score_entry, aggregate_unit_metrics
+import json
+
+import eval.unit as unit
+from eval.unit import ranked_files, score_entry, aggregate_unit_metrics, run_unit_eval
 
 
-def test_parse_search_output_extracts_paths():
-    output = (
-        "MATCH 1: llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp (lines 120-180)\n"
-        "----------------------------------------\n"
-        "some code\n\n"
-        "MATCH 2: llvm/lib/Target/X86/X86ISelLowering.cpp (lines 3200-3260)\n"
-        "----------------------------------------\n"
-        "more code\n\n"
-    )
-    paths = parse_search_output(output)
-    assert paths == [
+def _cand(rank, path, returned=True):
+    return {"rank": rank, "path": path, "start_line": 1, "end_line": 9,
+            "returned": returned, "file_type": "prod", "lang": "c"}
+
+
+def test_ranked_files_follow_rank_order_and_drop_repeats():
+    candidates = [
+        _cand(2, "llvm/lib/Target/X86/X86ISelLowering.cpp"),
+        _cand(1, "llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp"),
+        _cand(3, "llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp"),
+        _cand(4, "other.cpp", returned=False),
+    ]
+    assert ranked_files(candidates) == [
         "llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp",
         "llvm/lib/Target/X86/X86ISelLowering.cpp",
+        "other.cpp",
     ]
+    assert ranked_files([]) == []
 
 
-def test_parse_search_output_empty():
-    assert parse_search_output("No results found.\n") == []
-    assert parse_search_output("") == []
+def test_run_unit_eval_scores_the_daemons_replay(tmp_path, monkeypatch):
+    from engine import client
+    bench = tmp_path / "bench.json"
+    bench.write_text(json.dumps([
+        {"id": "t-1", "prompt": "find the GIL", "expected_files": [],
+         "expected_search_targets": ["Python/ceval_gil.c"], "acceptable_files": []},
+        {"id": "t-2", "prompt": "find the parser", "expected_files": ["Parser/parser.c"]},
+        {"id": "t-3", "prompt": "no target", "expected_files": []},
+    ]))
+    requests = []
+    answers = iter([
+        {"ok": False, "status": "warming"},
+        {"ok": True, "candidates": [_cand(1, "Python/pystate.c"), _cand(2, "Python/ceval_gil.c")]},
+        {"ok": True, "candidates": [_cand(1, "Lib/ast.py")]},
+    ])
+
+    def fake_request(payload, timeout=30.0):
+        requests.append((payload, timeout))
+        return next(answers)
+
+    monkeypatch.setattr(client, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(client, "request", fake_request)
+    monkeypatch.setattr(unit.time, "sleep", lambda s: None)
+    monkeypatch.setattr(unit, "capture_git_metadata", lambda: {})
+    report = run_unit_eval(str(bench), top=5, repo_path=str(tmp_path))
+    # a warming answer is retried; the entry with no target is skipped
+    assert [r[0]["query"] for r in requests] == ["find the GIL", "find the GIL", "find the parser"]
+    assert requests[0] == ({"cmd": "replay", "repo": str(tmp_path), "query": "find the GIL",
+                            "n_results": 5, "all_files": False, "use_bm25": False}, 120.0)
+    assert [t["id"] for t in report["tasks"]] == ["t-1", "t-2"]
+    assert report["tasks"][0]["results"] == [{"rank": 1, "path": "Python/pystate.c"},
+                                             {"rank": 2, "path": "Python/ceval_gil.c"}]
+    assert report["tasks"][0]["reciprocal_rank"] == 0.5
+    assert report["summary"]["hit_rate"] == 0.5 and report["summary"]["MRR"] == 0.25
+
+
+def test_run_unit_eval_stops_when_the_repo_is_not_searchable(tmp_path, monkeypatch, capsys):
+    from engine import client
+    bench = tmp_path / "bench.json"
+    bench.write_text(json.dumps([{"id": "t-1", "prompt": "q", "expected_files": ["a.c"]}]))
+    monkeypatch.setattr(client, "ensure_daemon", lambda: True)
+    monkeypatch.setattr(client, "request",
+                        lambda payload, timeout=30.0: {"ok": False, "error": "not enabled"})
+    with pytest.raises(SystemExit):
+        run_unit_eval(str(bench), repo_path=str(tmp_path))
+    assert "code-search enable" in capsys.readouterr().err
 
 
 def test_score_entry_hit_at_rank_1():

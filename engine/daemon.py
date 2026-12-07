@@ -14,7 +14,8 @@ import uuid
 from pathlib import Path
 
 from engine import offline, paths, registry, repoident, usagelog
-from engine.repo_index import RepoIndex, clone_index, IndexMissingError, RRF_K
+from engine.repo_index import (RepoIndex, clone_index, IndexMissingError,
+                               ReplayBM25Unavailable, RRF_K)
 from engine.watcher import IndexQueue, RepoWatch
 
 IDLE_EXIT_SECONDS = 600
@@ -386,6 +387,45 @@ class Daemon:
             resp["warning"] = (f"last index update failed ({err}); results may "
                                f"be stale — run 'code-search reindex'")
         return resp
+
+    def cmd_replay(self, req):
+        """Run a query for `insights` (and eval) and return the ranked
+        candidates, without chunk text. Read-only: it never registers a
+        worktree, never queues an index, never writes to the usage log."""
+        root = Path(req["repo"])
+        r = registry.resolve(root)
+        if not (r.family_enabled and r.registered):
+            return {"ok": False, "error": "not enabled"}
+        ri = self._repo_index(r.repo_id, repoident.repo_root(root))
+        if ri.count() == 0:
+            if r.repo_id in self.queue.pending() \
+                    or self.queue.active_repo() == r.repo_id:
+                return {"ok": False, "status": "warming"}
+            if self.queue.failed(r.repo_id):
+                return {"ok": False, "status": "index_error"}
+            return {"ok": False, "status": "empty"}
+        # An index exists, so the model has been loaded on this machine
+        # before: loading it again here needs no download.
+        with self.lock:
+            err = self.model_error
+        self._ensure_model_async()
+        if not self.model_ready.is_set():
+            return {"ok": False,
+                    "status": "index_error" if err is not None else "warming"}
+        trace = {}
+        try:
+            ri.search(req["query"], n_results=req.get("n_results", 5),
+                      all_files=req.get("all_files", False),
+                      use_bm25=req.get("use_bm25", False), trace=trace,
+                      replay_bm25=True)
+        except IndexMissingError:
+            return {"ok": False, "status": "warming"}
+        except ReplayBM25Unavailable:
+            return {"ok": False, "status": "bm25_unavailable"}
+        keys = ("rank", "path", "start_line", "end_line", "returned",
+                "file_type", "lang")
+        return {"ok": True, "candidates": [
+            {k: c[k] for k in keys} for c in trace.get("candidates", [])]}
 
     def cmd_reindex(self, req):
         root = Path(req["repo"])

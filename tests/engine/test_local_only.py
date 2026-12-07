@@ -477,3 +477,43 @@ def test_weights_and_code_load_from_the_pinned_snapshot(real_model, tripwire,
     for name, file in report["remote"].items():
         assert Path(file).read_bytes() == (
             real_snapshot / Path(file).name).read_bytes(), name
+
+
+# -- the usage report (no model, no daemon) -----------------------------
+@pytest.mark.parametrize("argv", [["insights"], ["insights", "--json"],
+                                  ["insights", "--episodes"],
+                                  ["insights", "--no-replay", "--repo"]])
+def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
+                                       argv):
+    """`insights` reads the local log and prints: it opens no network
+    socket, starts no daemon and writes nothing."""
+    from engine import registry, usagelog
+    from tests.engine.test_insights import A, Log
+    env, log = tripwire
+    home = tmp_path / "csh"
+    env["CODE_SEARCH_HOME"] = str(home)
+    repo = make_repo(tmp_path)
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(home))
+    reg = registry.enable(repo)
+    events = Log(repo=reg.repo_id, family=reg.family_id)
+    events.session_start(0)
+    events.prompt(1, "A")
+    events.search(10, "where is the thing", A)
+    events.grep(20, "thing")
+    for ev in events.events:
+        assert usagelog.append(ev)
+
+    def tree():
+        return sorted((str(p.relative_to(home)), p.stat().st_size)
+                      for p in home.rglob("*") if p.is_file())
+    before = tree()
+    r = subprocess.run([str(ROOT / "bin" / "code-search"), *argv], cwd=repo,
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert r.stderr == ""
+    assert "LOADED" in log.read_text(), "tripwire was not in the CLI process"
+    assert _blocked(log) == []
+    # no daemon was started, and nothing was written under the home
+    assert not (home / "daemon.sock").exists()
+    assert not (home / "daemon.pid").exists()
+    assert tree() == before

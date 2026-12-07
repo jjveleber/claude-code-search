@@ -61,7 +61,8 @@ jobs:
           export CODE_SEARCH_HOME="$RUNNER_TEMP/csh39"
           bin/code-search --help > /dev/null
           bin/code-search status
-          PYTHONPATH="$PWD" python3 -c 'import engine.usagelog, engine.capture'
+          PYTHONPATH="$PWD" python3 -c 'import engine.usagelog, engine.capture, engine.insights'
+          bin/code-search insights > /dev/null
           # no venv in this home: doctor must report that, not crash
           bin/code-search doctor --json > "$RUNNER_TEMP/doctor39.json" || true
           python3 - "$RUNNER_TEMP/doctor39.json" <<'PYEOF'

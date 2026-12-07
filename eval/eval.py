@@ -252,7 +252,7 @@ def main():
     p_unit = sub.add_parser("unit", help="Run unit eval (no Claude needed)")
     p_unit.add_argument("--top", type=int, default=5, help="Top-N results to score (default: 5)")
     p_unit.add_argument("--benchmark", help="Path to benchmark JSON (default: benchmarks/llvm.json)")
-    p_unit.add_argument("--repo-path", help="Path to repo with its own index and venv (e.g. /path/to/cpython)")
+    p_unit.add_argument("--repo-path", help="Path to an enabled repo (e.g. /path/to/cpython); default: this repo")
     p_unit.set_defaults(func=cmd_unit)
 
     # results

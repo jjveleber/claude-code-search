@@ -350,3 +350,34 @@ def test_search_trace_with_bm25_is_not_truncated(tmp_path):
     top = cands[0]
     assert top["rrf"] == pytest.approx(
         1.0 / (60 + top["sem_rank"]) + 1.0 / (60 + top["bm25_rank"]))
+
+
+# ---- replay-only BM25 (insights and eval; spec 4.7) --------------------------
+def test_replay_bm25_is_built_in_memory_and_never_used_by_a_real_search(
+        indexed, monkeypatch):
+    from engine import repo_index
+    _, idx_dir, ri, _ = indexed
+    ri.invalidate_caches()
+    before = sorted(p.name for p in idx_dir.iterdir())
+    assert "bm25_corpus.json" not in before
+    trace = {}
+    ri.search("authenticate", use_bm25=True, trace=trace, replay_bm25=True)
+    assert trace["bm25_active"] is True
+    assert all(c["bm25_rank"] is not None for c in trace["candidates"])
+    # nothing written, and the cache a real search reads is still empty
+    assert sorted(p.name for p in idx_dir.iterdir()) == before
+    assert ri._bm25 is None and ri._replay_bm25 is not None
+    real = {}
+    plain = ri.search("authenticate", use_bm25=True, trace=real)
+    assert real["bm25_active"] is False
+    assert plain == ri.search("authenticate")
+    # semantic-only replay does not touch BM25 at all
+    ri.invalidate_caches()
+    assert ri._replay_bm25 is None
+    ri.search("authenticate", trace={}, replay_bm25=True)
+    assert ri._replay_bm25 is None
+    # above the cap there is no in-memory build
+    monkeypatch.setattr(repo_index, "REPLAY_BM25_MAX_CHUNKS", 1)
+    with pytest.raises(repo_index.ReplayBM25Unavailable):
+        ri.search("authenticate", use_bm25=True, trace={}, replay_bm25=True)
+    assert ri._replay_bm25 is None
