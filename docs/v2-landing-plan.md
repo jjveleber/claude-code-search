@@ -186,7 +186,15 @@ Phase B: learning
   unbounded lock waits in session hooks, and project code shadowing plugin imports: all
   fixed. Stored queries have outside-path terms replaced by `<abs>` (spec amended).
   Not verified: a live Claude Code session (hooks were driven by fixtures and a driver).
-- [ ] 10. Insights, health check, episode review
+- [x] 10. Insights, health check, episode review. PR #54: `code-search insights` (default
+  report is closed vocabulary: no queries, paths or repo names; held under a 10,563-case
+  mutation fuzz), `--json`, `--episodes` (local only), daemon `replay`, repaired
+  `eval/unit.py`. 736 tests, CI green on both OSes. Health ranges are provisional, seeded
+  from the cpython benchmark (13 of 16 hit, 5 of 16 at rank 1): three measures judged, skip
+  rate reported without a verdict; a provisional range never prints OUT OF RANGE. Under-use
+  is an upper bound (replay runs on today's index). Three review rounds, all findings fixed.
+  Open: with binding (non-provisional) ranges the summary still says "Working as expected:
+  X of Y" when X is below Y.
 - [ ] 11. Replay tuning
 
 Phase C: release
