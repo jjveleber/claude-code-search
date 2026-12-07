@@ -50,7 +50,7 @@ def test_request_round_trip():
 
 
 @pytest.mark.parametrize("raw", [
-    b"\xff\xfe not utf-8\n", b"not json\n", b"\n", b""])
+    b'{"ok": "\xff"}\n', b"\x80\x81\n", b"not json\n", b"\n", b""])
 def test_request_with_an_unusable_answer_is_daemon_unavailable(raw):
     """Bytes that are not UTF-8 raise UnicodeDecodeError, a ValueError but
     not a JSONDecodeError: callers only handle DaemonUnavailable."""
