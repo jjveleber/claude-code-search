@@ -84,6 +84,12 @@ def supported_interpreters(monkeypatch):
     monkeypatch.setattr(setup_venv, "_pick_python", lambda: "python3.12")
 
 
+@pytest.fixture(autouse=True)
+def stock_torch(monkeypatch):
+    """Default: no GPU probe, stock torch. Build tests override."""
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "stock")
+
+
 def test_main_writes_marker_on_pip_success(monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", _fake_run(0))
     assert setup_venv.main() == 0
@@ -221,6 +227,279 @@ def test_main_rebuilds_stale_venv_from_scratch(monkeypatch, capsys):
     assert not stale.exists()
     assert paths.venv_python().exists()
     assert setup_venv.venv_ok() is True
+
+
+# --- torch build: ROCm on WSL2 with a usable AMD GPU, stock elsewhere ---
+
+_REAL_TORCH_BUILD = setup_venv._torch_build
+_ROCMINFO_GPU = "  Name:                    gfx1100\n"
+
+
+_REAL_EXISTS = setup_venv.os.path.exists
+
+
+def _fake_dxg(monkeypatch, present):
+    """Fake only /dev/dxg; every other path is answered for real."""
+    monkeypatch.setattr(
+        setup_venv.os.path, "exists",
+        lambda p: present if str(p) == "/dev/dxg" else _REAL_EXISTS(p))
+
+
+def _fake_machine(monkeypatch, dxg, rocminfo, returncode=0):
+    """Fake the two probes: /dev/dxg and `rocminfo`. rocminfo is its stdout,
+    or None for "not installed". Returns the env the probe was run with.
+    venv and pip calls behave like _fake_run(0)."""
+    monkeypatch.setattr(setup_venv, "_torch_build", _REAL_TORCH_BUILD)
+    _fake_dxg(monkeypatch, dxg)
+    seen = {"pip": []}
+
+    def run(cmd, *a, **k):
+        if cmd == ["rocminfo"]:
+            seen["env"] = k.get("env")
+            if rocminfo is None:
+                raise FileNotFoundError("rocminfo")
+            return subprocess.CompletedProcess(
+                cmd, returncode, stdout=rocminfo, stderr="")
+        if str(cmd[0]).endswith("pip"):
+            seen["pip"].append([str(c) for c in cmd[1:]])
+        else:
+            _fake_venv_python()
+        return _Completed(0)
+    monkeypatch.setattr(subprocess, "run", run)
+    return seen
+
+
+def test_torch_build_rocm_on_wsl2_with_usable_rocm(monkeypatch):
+    seen = _fake_machine(monkeypatch, dxg=True, rocminfo=_ROCMINFO_GPU)
+    assert setup_venv._torch_build() == "rocm"
+    # rocminfo sees nothing through /dev/dxg without this flag
+    assert seen["env"]["HSA_ENABLE_DXG_DETECTION"] == "1"
+
+
+@pytest.mark.parametrize("rocminfo", [
+    None, "", "ROCk module is NOT loaded\n",
+    # "gfx" somewhere is not a device line
+    "error: no gfx device found\n",
+    "      Name:                    amdgcn-amd-amdhsa--gfx1100\n",
+])
+def test_torch_build_stock_on_wsl2_without_usable_rocm(monkeypatch, rocminfo):
+    _fake_machine(monkeypatch, dxg=True, rocminfo=rocminfo)
+    assert setup_venv._torch_build() == "stock"
+
+
+def test_torch_build_stock_when_rocminfo_exits_nonzero(monkeypatch):
+    _fake_machine(monkeypatch, dxg=True, rocminfo=_ROCMINFO_GPU, returncode=1)
+    assert setup_venv._torch_build() == "stock"
+
+
+def test_rocm_probe_survives_undecodable_output(monkeypatch, tmp_path):
+    # Real subprocess, real decoding: bytes that are not UTF-8 must not
+    # crash setup, and the device line after them still counts.
+    monkeypatch.setattr(setup_venv, "_torch_build", _REAL_TORCH_BUILD)
+    _fake_dxg(monkeypatch, True)
+    fake = tmp_path / "bin" / "rocminfo"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nprintf '\\377\\376 junk\\n"
+                    "  Name:                    gfx1100\\n'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
+    assert setup_venv._torch_build() == "rocm"
+
+
+def test_torch_build_stock_when_rocminfo_hangs(monkeypatch):
+    _fake_machine(monkeypatch, dxg=True, rocminfo=_ROCMINFO_GPU)
+
+    def hang(cmd, *a, **k):
+        raise subprocess.TimeoutExpired(cmd, k["timeout"])
+    monkeypatch.setattr(subprocess, "run", hang)
+    assert setup_venv._torch_build() == "stock"
+
+
+def test_torch_build_stock_without_dxg(monkeypatch):
+    # Plain Linux and macOS (MPS comes with the stock build): no /dev/dxg,
+    # so ROCm is not even probed.
+    _fake_machine(monkeypatch, dxg=False, rocminfo=_ROCMINFO_GPU)
+
+    def boom(*a, **k):
+        raise AssertionError("rocminfo must not run without /dev/dxg")
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert setup_venv._torch_build() == "stock"
+
+
+def _record_pip(monkeypatch):
+    """Like _fake_run(0), recording the arguments of every pip call."""
+    calls = []
+
+    def run(cmd, *a, **k):
+        if str(cmd[0]).endswith("pip"):
+            calls.append([str(c) for c in cmd[1:]])
+        else:
+            _fake_venv_python()
+        return _Completed(0)
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+_PIP_REQUIREMENTS = ["install", "-r", str(setup_venv.REQUIREMENTS)]
+
+
+def test_main_installs_only_requirements_for_stock(monkeypatch, capsys):
+    _fake_dxg(monkeypatch, False)
+    calls = _record_pip(monkeypatch)
+    assert setup_venv.main() == 0
+    assert calls == [_PIP_REQUIREMENTS]
+    assert "ROCm" not in capsys.readouterr().out
+
+
+def test_main_installs_rocm_torch_before_requirements(monkeypatch, capsys):
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+    calls = _record_pip(monkeypatch)
+    assert setup_venv.main() == 0
+    assert calls == [
+        ["install", "torch==2.11.0+rocm7.2",
+         "--index-url", "https://download.pytorch.org/whl/rocm7.2"],
+        _PIP_REQUIREMENTS,
+    ]
+    assert paths.venv_ok_path().read_text() == setup_venv._marker("rocm")
+    assert setup_venv.venv_ok() is True
+
+
+def test_main_no_marker_when_rocm_torch_install_fails(monkeypatch, capsys):
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+    calls = []
+
+    def run(cmd, *a, **k):
+        if str(cmd[0]).endswith("pip"):
+            calls.append(cmd)
+            return _Completed(1)
+        _fake_venv_python()
+        return _Completed(0)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert setup_venv.main() == 1
+    assert len(calls) == 1          # requirements not attempted after it
+    assert not paths.venv_ok_path().exists()
+
+
+@pytest.mark.parametrize("rocminfo", [None, "no devices\n"])
+def test_main_says_gpu_needs_rocm_when_dxg_without_rocm(
+        monkeypatch, capsys, rocminfo):
+    # The real _torch_build over faked probes, not the autouse stub. The line
+    # must hold on NVIDIA and Intel WSL2 machines too, and with no rocminfo.
+    seen = _fake_machine(monkeypatch, dxg=True, rocminfo=rocminfo)
+    assert setup_venv.main() == 0
+    assert seen["pip"] == [_PIP_REQUIREMENTS]
+    out = capsys.readouterr().out
+    assert "If this machine has an AMD GPU" in out
+    assert "needs ROCm" in out and "README" in out
+    assert "rocminfo" not in out
+    assert paths.venv_ok_path().read_text() == setup_venv._req_hash()
+
+
+# --- marker: the torch build is part of what makes a venv ok ---
+
+def test_markers_differ_by_build():
+    assert setup_venv._marker("stock") == setup_venv._req_hash()
+    assert setup_venv._marker("rocm") != setup_venv._marker("stock")
+    assert setup_venv.ROCM_TORCH in setup_venv._marker("rocm")
+
+
+def test_venv_ok_accepts_either_build_without_probing(monkeypatch):
+    # enable and the session hook call venv_ok() on every run: it must not
+    # probe the GPU, nor report a working stock venv as stale just because
+    # the machine has since gained ROCm.
+    def boom(*a, **k):
+        raise AssertionError("venv_ok must not probe")
+    monkeypatch.setattr(setup_venv, "_torch_build", boom)
+    monkeypatch.setattr(subprocess, "run", boom)
+    _fake_venv_python()
+    for build in ("stock", "rocm"):
+        paths.venv_ok_path().write_text(setup_venv._marker(build))
+        assert setup_venv.venv_ok() is True
+
+
+def test_venv_ok_false_when_rocm_pin_changed(monkeypatch):
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("rocm"))
+    monkeypatch.setattr(setup_venv, "ROCM_TORCH", "torch==9.9.9+rocm9.9")
+    assert setup_venv.venv_ok() is False
+
+
+def test_setup_rebuilds_stock_venv_once_rocm_is_usable(monkeypatch, capsys):
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("stock"))
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+    calls = _record_pip(monkeypatch)
+    assert setup_venv.main() == 0
+    assert len(calls) == 2 and "torch==2.11.0+rocm7.2" in calls[0]
+    assert "Removing stale venv" in capsys.readouterr().out
+    # no rebuild loop: the next run is a no-op
+    calls.clear()
+    assert setup_venv.main() == 0
+    assert calls == []
+    assert "already up to date" in capsys.readouterr().out
+
+
+def test_failed_rebuild_to_rocm_leaves_no_valid_marker(monkeypatch, capsys):
+    # venv.ok lives outside the venv dir. A stock marker surviving a failed
+    # rebuild would vouch for a broken venv.
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("stock"))
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+    monkeypatch.setattr(subprocess, "run", _fake_run(1))
+    assert setup_venv.main() == 1
+    assert not paths.venv_ok_path().exists()
+    assert setup_venv.venv_ok() is False
+
+
+def test_marker_removed_before_the_venv_is_rebuilt(monkeypatch, capsys):
+    # Interrupted rebuild (python -m venv raising, Ctrl-C): no marker either.
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("stock"))
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+
+    def run(cmd, *a, **k):
+        assert not paths.venv_ok_path().exists()
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        setup_venv.main()
+    assert setup_venv.venv_ok() is False
+
+
+def test_marker_kept_when_daemon_blocks_the_rebuild(monkeypatch, capsys):
+    # Nothing was removed, so the working stock venv must stay "ok".
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("stock"))
+    monkeypatch.setattr(setup_venv, "_torch_build", lambda: "rocm")
+    monkeypatch.setattr(setup_venv, "_stop_daemon", lambda: False)
+    assert setup_venv.main() == 1
+    assert setup_venv.venv_ok() is True
+
+
+def test_rocm_venv_rebuilt_as_rocm_when_probe_says_stock(monkeypatch, capsys):
+    # Requirements (or the ROCm pin) changed, and the probe fails at that
+    # moment: the rebuild must not silently drop the user to CPU.
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(
+        "hash-of-older-requirements torch==2.10.0+rocm7.1")
+    calls = _record_pip(monkeypatch)       # autouse probe says "stock"
+    assert setup_venv.main() == 0
+    assert len(calls) == 2 and setup_venv.ROCM_TORCH in calls[0]
+    assert paths.venv_ok_path().read_text() == setup_venv._marker("rocm")
+
+
+def test_setup_keeps_rocm_venv_when_probe_says_stock(monkeypatch, capsys):
+    # A ROCm venv also runs on CPU. A failed rocminfo probe must not swap it
+    # for a multi-GB stock download.
+    _fake_venv_python()
+    paths.venv_ok_path().write_text(setup_venv._marker("rocm"))
+
+    def boom(*a, **k):
+        raise AssertionError("must not rebuild a ROCm venv to stock")
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert setup_venv.main() == 0
+    assert "already up to date" in capsys.readouterr().out
+    assert paths.venv_ok_path().read_text() == setup_venv._marker("rocm")
 
 
 # --- requirements: the model stack must be pinned ---
