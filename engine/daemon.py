@@ -56,6 +56,7 @@ class Daemon:
         self.model_ready = threading.Event()   # set only on successful load
         self.model_loading = False
         self.model_error = None                # last load failure, or None
+        self.model_device = {}                 # device the model loaded on
         self.shutting_down = threading.Event()
         self._handlers = set()                 # live request-handler threads
         self._handlers_lock = threading.Lock()
@@ -70,10 +71,11 @@ class Daemon:
 
         def load():
             try:
-                from engine.embedding import HFCodeEmbeddingFunction
+                from engine.embedding import HFCodeEmbeddingFunction, device_info
                 HFCodeEmbeddingFunction("nomic-ai/CodeRankEmbed")
                 with self.lock:
                     self.model_loading = False
+                    self.model_device = device_info()
                 self.model_ready.set()
             except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
@@ -371,14 +373,30 @@ class Daemon:
         self._queue_index(r.repo_id, repoident.repo_root(root), r.bm25)
         return {"ok": True}
 
+    def cmd_load_model(self, req):
+        """Start the model load if it has not started (used by `doctor`,
+        which then polls status for the device)."""
+        self._ensure_model_async()
+        return {"ok": True}
+
     def cmd_status(self, req):
         with self.lock:
             watched = {rid: {"path": w["path"],
-                             "sessions": sorted(w["sessions"])}
+                             "sessions": sorted(w["sessions"]),
+                             "observer": w["watch"].describe()}
                        for rid, w in self.watches.items()}
-        return {"ok": True, "watched": watched,
+            if self.model_ready.is_set():
+                model = dict(self.model_device, state="ready")
+            elif self.model_error is not None:
+                model = {"state": "error", "error": self.model_error}
+            else:
+                model = {"state": "loading" if self.model_loading
+                         else "not_loaded"}
+        return {"ok": True, "pid": os.getpid(), "watched": watched,
                 "uptime_s": int(time.time() - self.started),
-                "queue_pending": self.queue.pending()}
+                "queue_pending": self.queue.pending(),
+                "queue_active": self.queue.active_repo(),
+                "model": model}
 
     # ---- logging --------------------------------------------------------
     def _log_search(self, rid, req, results, secs):

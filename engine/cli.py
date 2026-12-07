@@ -2,8 +2,12 @@
 """Deterministic CLI — all state-changing logic lives here, not in slash
 command prose. Stdlib only (search results come from the daemon)."""
 import argparse
+import json
 import os
+import platform
+import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -190,6 +194,236 @@ def cmd_setup(args) -> int:
     return setup_venv.main()
 
 
+# ---- doctor ---------------------------------------------------------------
+MODEL_REPOS = ("nomic-ai/CodeRankEmbed", "nomic-ai/nomic-bert-2048")
+DOCTOR_MODEL_WAIT = 300.0    # bound on waiting for the daemon's model load
+DOCTOR_SEARCH_WAIT = 120.0   # bound on waiting for the index to warm
+
+_VENV_PROBE = """
+import importlib.metadata as m, json, sys
+out = {"python": sys.version.split()[0], "packages": {}}
+for name in sys.argv[1:]:
+    try:
+        out["packages"][name] = m.version(name)
+    except m.PackageNotFoundError:
+        out["packages"][name] = None
+print(json.dumps(out))
+"""
+
+
+def _check(name, status, summary, detail=None) -> dict:
+    return {"name": name, "status": status, "summary": summary,
+            "detail": detail or {}}
+
+
+def _required_packages() -> list[str]:
+    names = ["torch"]
+    for line in setup_venv.REQUIREMENTS.read_text().splitlines():
+        m = re.match(r"[A-Za-z0-9_.-]+", line.strip())
+        if m:
+            names.append(m.group(0))
+    return names
+
+
+def _doctor_venv() -> dict:
+    py = paths.venv_python()
+    detail = {"venv": str(paths.venv_dir()), "python_path": str(py)}
+    if not py.exists():
+        return _check("venv", "fail", "missing: run 'code-search setup'",
+                      detail)
+    try:
+        r = subprocess.run([str(py), "-c", _VENV_PROBE, *_required_packages()],
+                           capture_output=True, text=True, timeout=60)
+        detail.update(json.loads(r.stdout))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return _check("venv", "fail", "venv python does not run: run "
+                      "'code-search setup'",
+                      dict(detail, error=f"{type(e).__name__}: {e}"))
+    missing = sorted(k for k, v in detail["packages"].items() if v is None)
+    if missing:
+        return _check("venv", "fail", f"missing packages: {', '.join(missing)}"
+                      ": run 'code-search setup'", detail)
+    if not setup_venv.venv_ok():
+        return _check("venv", "fail", "built for other requirements: run "
+                      "'code-search setup'", detail)
+    return _check("venv", "pass", f"python {detail['python']}, "
+                  f"torch {detail['packages']['torch']}", detail)
+
+
+def _hf_hub_cache() -> Path:
+    env = os.environ
+    if env.get("HF_HUB_CACHE"):
+        return Path(env["HF_HUB_CACHE"])
+    if env.get("HF_HOME"):
+        return Path(env["HF_HOME"]) / "hub"
+    cache = env.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache) / "huggingface" / "hub"
+
+
+def _doctor_model_cache() -> dict:
+    hub = _hf_hub_cache()
+    repos = {}
+    for repo in MODEL_REPOS:
+        snaps = hub / ("models--" + repo.replace("/", "--")) / "snapshots"
+        try:
+            repos[repo] = sorted(d.name for d in snaps.iterdir()
+                                 if d.is_dir() and any(d.iterdir()))
+        except OSError:
+            repos[repo] = []
+    missing = [r for r, revs in repos.items() if not revs]
+    if missing:
+        return _check("model cache", "fail",
+                      f"not cached: {', '.join(missing)} (downloads on first "
+                      f"model load; needs network once)",
+                      {"hub_cache": str(hub), "snapshots": repos})
+    return _check("model cache", "pass", f"{MODEL_REPOS[0]} cached",
+                  {"hub_cache": str(hub), "snapshots": repos})
+
+
+def _doctor_daemon():
+    """(check, status response or None)."""
+    try:
+        st = client.status()
+    except client.DaemonUnavailable as e:
+        return _check("daemon", "fail", f"not running and will not start: {e}",
+                      {"socket": str(paths.socket_path())}), None
+    if "model" not in st:
+        return _check("daemon", "fail", "running older code: stop it "
+                      "(kill the pid in the pid file), then rerun",
+                      {"pid_file": str(paths.pid_path()), "status": st}), None
+    return _check("daemon", "pass", f"pid {st['pid']}, up {st['uptime_s']}s, "
+                  f"watching {len(st['watched'])} repo(s)",
+                  {"socket": str(paths.socket_path()), "status": st}), st
+
+
+def _doctor_device() -> dict:
+    """The device the daemon's model actually loaded on. Triggers the load
+    and waits (bounded) when the model is not in memory yet."""
+    name = "compute device"
+    deadline = time.time() + DOCTOR_MODEL_WAIT
+    try:
+        client.request({"cmd": "load_model"}, timeout=10.0)
+        while True:
+            model = client.request({"cmd": "status"}, timeout=10.0)["model"]
+            if model["state"] not in ("loading", "not_loaded") \
+                    or time.time() >= deadline:
+                break
+            time.sleep(1.0)
+    except (client.DaemonUnavailable, KeyError) as e:
+        return _check(name, "fail", f"daemon stopped answering: {e}")
+    if model["state"] == "ready":
+        dev = model.get("device") or "unknown"
+        label = f"{dev} ({model['name']})" if model.get("name") else dev
+        return _check(name, "pass", label, model)
+    if model["state"] == "error":
+        return _check(name, "fail", f"model failed to load: {model['error']}",
+                      model)
+    return _check(name, "fail", f"model still loading after "
+                  f"{int(DOCTOR_MODEL_WAIT)}s: rerun doctor shortly", model)
+
+
+def _doctor_watcher(root) -> dict:
+    try:
+        resp = client.watch(root, os.getpid())
+        st = client.status()
+    except client.DaemonUnavailable as e:
+        return _check("watcher", "fail", f"daemon stopped answering: {e}")
+    w = st.get("watched", {}).get(resp.get("repo_id"))
+    if not resp.get("ok") or w is None:
+        return _check("watcher", "fail", "daemon did not start a watch for "
+                      "this repo", {"watch_response": resp})
+    obs = w.get("observer", {})
+    if not obs.get("alive"):
+        return _check("watcher", "fail", "file observer thread is not running",
+                      w)
+    return _check("watcher", "pass", f"{obs.get('kind')} watching {w['path']}",
+                  w)
+
+
+def _doctor_search(root) -> dict:
+    name = "test search"
+    t0 = time.time()
+    try:
+        resp = client.search(root, "doctor self test", n_results=1,
+                             session_id="doctor",
+                             warm_deadline=DOCTOR_SEARCH_WAIT)
+    except client.DaemonUnavailable as e:
+        return _check(name, "fail", f"daemon stopped answering: {e}")
+    secs = round(time.time() - t0, 2)
+    if resp.get("ok"):
+        return _check(name, "pass", f"{len(resp['results'])} result(s) in "
+                      f"{secs}s", {"seconds": secs,
+                                   "warning": resp.get("warning")})
+    status = resp.get("status")
+    if status == "empty":
+        return _check(name, "pass", "index is empty (no indexable files)",
+                      {"seconds": secs})
+    if status == "timeout":
+        return _check(name, "fail", f"index still building after "
+                      f"{int(DOCTOR_SEARCH_WAIT)}s: rerun doctor shortly",
+                      {"seconds": secs})
+    return _check(name, "fail", resp.get("error") or f"search failed "
+                  f"({status})", {"response": resp})
+
+
+def _log_tail(path: Path, lines: int = 40) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            return f.read().decode(errors="replace").splitlines()[-lines:]
+    except OSError:
+        return []
+
+
+def cmd_doctor(args) -> int:
+    """Pass or fail per component. Everything stays on this machine: the
+    report goes to stdout and nowhere else."""
+    checks = [_doctor_venv()]
+    daemon_check, st = _doctor_daemon()
+    checks.append(daemon_check)
+    root = _root()
+    enabled = root is not None and registry.resolve(root).family_enabled
+    if st is None:
+        checks.append(_check("compute device", "skip", "needs the daemon"))
+    else:
+        checks.append(_doctor_device())
+    # after the device check: a first model load is what fills the cache
+    checks.append(_doctor_model_cache())
+    for name, fn in (("watcher", _doctor_watcher),
+                     ("test search", _doctor_search)):
+        if st is None:
+            checks.append(_check(name, "skip", "needs the daemon"))
+        elif not enabled:
+            checks.append(_check(name, "skip", "not inside an enabled repo "
+                                 "(run it in a repo after 'code-search "
+                                 "enable')"))
+        else:
+            checks.append(fn(root))
+    failed = [c["name"] for c in checks if c["status"] == "fail"]
+    if args.json:
+        daemon_log = paths.logs_dir() / "daemon.log"
+        print(json.dumps({
+            "ok": not failed, "failed": failed, "checks": checks,
+            "system": {"platform": platform.platform(),
+                       "machine": platform.machine(),
+                       "cli_python": sys.version.split()[0],
+                       "home": str(paths.home()),
+                       "plugin_root": str(client.PLUGIN_ROOT),
+                       "repo": str(root) if root else None,
+                       "repo_enabled": enabled,
+                       "daemon_log": str(daemon_log),
+                       "daemon_log_tail": _log_tail(daemon_log)},
+        }, indent=2))
+    else:
+        for c in checks:
+            print(f"{c['status'].upper():<4}  {c['name']:<15} {c['summary']}")
+        print("All checks passed." if not failed else
+              f"{len(failed)} check(s) failed. Details: code-search doctor "
+              f"--json")
+    return 1 if failed else 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="code-search")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -211,12 +445,14 @@ def main(argv=None) -> int:
     sub.add_parser("reindex")
     sub.add_parser("gc")
     sub.add_parser("setup")
+    drp = sub.add_parser("doctor")
+    drp.add_argument("--json", action="store_true")
 
     args = p.parse_args(argv)
     return {"search": cmd_search, "enable": cmd_enable,
             "disable": cmd_disable, "status": cmd_status,
             "reindex": cmd_reindex, "gc": cmd_gc,
-            "setup": cmd_setup}[args.cmd](args)
+            "setup": cmd_setup, "doctor": cmd_doctor}[args.cmd](args)
 
 
 if __name__ == "__main__":

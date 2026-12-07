@@ -609,3 +609,72 @@ def test_restore_watches_on_startup(monkeypatch, tmp_path):
         except OSError:
             pass
         proc.wait(timeout=15)
+
+
+def test_status_reports_model_state_and_device(monkeypatch, tmp_path):
+    """`doctor` reads the device the model actually loaded on from status."""
+    from engine import daemon as daemon_mod
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    d = daemon_mod.Daemon()
+    try:
+        assert d.cmd_status({})["model"] == {"state": "not_loaded"}
+        with d.lock:
+            d.model_loading = True
+        assert d.cmd_status({})["model"] == {"state": "loading"}
+        with d.lock:
+            d.model_loading = False
+            d.model_error = "OSError: no network"
+        assert d.cmd_status({})["model"] == {
+            "state": "error", "error": "OSError: no network"}
+        with d.lock:
+            d.model_error = None
+            d.model_device = {"device": "cuda:0", "name": "Some GPU"}
+        d.model_ready.set()
+        assert d.cmd_status({})["model"] == {
+            "state": "ready", "device": "cuda:0", "name": "Some GPU"}
+    finally:
+        d.queue.stop()
+
+
+def test_load_model_cmd_starts_the_load(monkeypatch, tmp_path):
+    from engine import daemon as daemon_mod
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    d = daemon_mod.Daemon()
+    called = []
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: called.append(1))
+    try:
+        assert d.handle({"cmd": "load_model"}) == {"ok": True}
+        assert called == [1]
+    finally:
+        d.queue.stop()
+
+
+def test_status_reports_observer_alive(monkeypatch, tmp_path):
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    d = daemon_mod.Daemon()
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: None)
+    monkeypatch.setattr(d, "_queue_index", lambda *a, **k: None)
+    try:
+        d.cmd_watch({"repo": str(repo), "session_pid": os.getpid()})
+        obs = d.cmd_status({})["watched"][reg.repo_id]["observer"]
+        assert obs["alive"] is True and "Observer" in obs["kind"]
+    finally:
+        d.cmd_unwatch_all({"repo": str(repo)})
+        d.queue.stop()
+
+
+def test_loaded_model_records_its_device(daemon):
+    """Real load: status must name the device the model is on."""
+    _req({"cmd": "load_model"})
+    deadline = time.time() + 300
+    while True:
+        model = _req({"cmd": "status"})["model"]
+        if model["state"] == "ready" or time.time() > deadline:
+            break
+        assert model["state"] != "error", model
+        time.sleep(1.0)
+    assert model["state"] == "ready"
+    assert model["device"].split(":")[0] in ("cpu", "cuda", "mps")

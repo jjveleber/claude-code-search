@@ -202,3 +202,171 @@ def test_gc_reports_reaped_count(tmp_path, monkeypatch, capsys):
 def test_setup_delegates_to_setup_venv(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.setup_venv, "main", lambda: 0)
     assert cli.main(["setup"]) == 0
+
+
+# --- doctor ---
+
+def _pass(name):
+    return lambda *a: cli._check(name, "pass", "fine")
+
+
+def _doctor_status(model, watched=None):
+    return {"ok": True, "pid": 42, "uptime_s": 3, "watched": watched or {},
+            "queue_pending": [], "queue_active": None, "model": model}
+
+
+@pytest.fixture
+def healthy(monkeypatch):
+    """Every doctor component passing; tests break one at a time."""
+    st = _doctor_status({"state": "ready", "device": "cuda:0",
+                         "name": "AMD Radeon RX 7900 XT"})
+    monkeypatch.setattr(cli, "_doctor_venv", _pass("venv"))
+    monkeypatch.setattr(cli, "_doctor_model_cache", _pass("model cache"))
+    monkeypatch.setattr(cli.client, "status", lambda: st)
+    monkeypatch.setattr(cli.client, "request", lambda req, timeout=0: st)
+    return st
+
+
+def test_doctor_outside_repo_skips_repo_checks(tmp_path, monkeypatch, capsys,
+                                               healthy):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "PASS  compute device  cuda:0 (AMD Radeon RX 7900 XT)" in out
+    assert "SKIP  watcher" in out and "SKIP  test search" in out
+    assert "All checks passed." in out
+
+
+def test_doctor_json_in_enabled_repo(tmp_path, monkeypatch, capsys, healthy):
+    import json
+    repo = make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    registry.enable(repo)
+    healthy["watched"]["rid1"] = {
+        "path": str(repo), "sessions": [1],
+        "observer": {"kind": "InotifyObserver", "alive": True}}
+    monkeypatch.setattr(cli.client, "watch",
+                        lambda r, p: {"ok": True, "repo_id": "rid1"})
+    seen = {}
+    monkeypatch.setattr(cli.client, "search", lambda *a, **k: seen.update(k)
+                        or {"ok": True, "results": [["a.py", 1, 2, "x", ""]]})
+    assert cli.main(["doctor", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True and report["failed"] == []
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert set(by_name) == {"venv", "model cache", "compute device", "daemon",
+                            "watcher", "test search"}
+    assert all(c["status"] == "pass" for c in report["checks"])
+    assert by_name["compute device"]["detail"]["device"] == "cuda:0"
+    assert by_name["watcher"]["detail"]["observer"]["alive"] is True
+    assert report["system"]["home"] == str(paths.home())
+    assert seen["session_id"] == "doctor"   # keeps it out of usage stats
+
+
+def test_doctor_fails_when_daemon_cannot_start(tmp_path, monkeypatch, capsys,
+                                               healthy):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.client, "status", _raise_unavail)
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  daemon" in out
+    assert "SKIP  compute device" in out
+    assert "1 check(s) failed" in out
+
+
+def test_doctor_fails_on_old_daemon_without_model_status(tmp_path, monkeypatch,
+                                                         capsys, healthy):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.client, "status",
+                        lambda: {"ok": True, "uptime_s": 1, "watched": {}})
+    assert cli.main(["doctor"]) == 1
+    assert "older code" in capsys.readouterr().out
+
+
+def test_doctor_waits_for_model_load(tmp_path, monkeypatch, capsys, healthy):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    sent = []
+    models = iter([{"state": "not_loaded"}, {"state": "loading"},
+                   {"state": "ready", "device": "mps:0", "name": None}])
+
+    def request(req, timeout=0):
+        sent.append(req["cmd"])
+        return {"ok": True} if req["cmd"] == "load_model" \
+            else _doctor_status(next(models))
+    monkeypatch.setattr(cli.client, "request", request)
+    assert cli.main(["doctor"]) == 0
+    assert sent[0] == "load_model"          # doctor triggers the load itself
+    assert "PASS  compute device  mps:0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model,needle", [
+    ({"state": "error", "error": "OSError: no network"}, "OSError: no network"),
+    ({"state": "loading"}, "still loading"),
+])
+def test_doctor_device_failures(tmp_path, monkeypatch, capsys, healthy,
+                                model, needle):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "DOCTOR_MODEL_WAIT", 0.0)
+    monkeypatch.setattr(cli.client, "request",
+                        lambda req, timeout=0: _doctor_status(model))
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  compute device" in out and needle in out
+
+
+def test_doctor_watcher_fails_when_observer_dead(tmp_path, monkeypatch, healthy):
+    repo = make_repo(tmp_path)
+    healthy["watched"]["rid1"] = {
+        "path": str(repo), "sessions": [1],
+        "observer": {"kind": "Observer", "alive": False}}
+    monkeypatch.setattr(cli.client, "watch",
+                        lambda r, p: {"ok": True, "repo_id": "rid1"})
+    assert cli._doctor_watcher(repo)["status"] == "fail"
+
+
+@pytest.mark.parametrize("resp,status", [
+    ({"ok": False, "status": "empty"}, "pass"),
+    ({"ok": False, "status": "timeout"}, "fail"),
+    ({"ok": False, "status": "index_error", "error": "boom"}, "fail"),
+])
+def test_doctor_search_outcomes(tmp_path, monkeypatch, resp, status):
+    monkeypatch.setattr(cli.client, "search", lambda *a, **k: resp)
+    assert cli._doctor_search(tmp_path)["status"] == status
+
+
+def test_doctor_venv_missing(tmp_path):
+    c = cli._doctor_venv()
+    assert c["status"] == "fail" and "code-search setup" in c["summary"]
+
+
+def test_doctor_venv_reports_missing_package(tmp_path, monkeypatch):
+    import sys
+    py = paths.venv_python()
+    py.parent.mkdir(parents=True)
+    py.symlink_to(sys.executable)
+    monkeypatch.setattr(cli, "_required_packages",
+                        lambda: ["pytest", "no-such-package-xyz"])
+    c = cli._doctor_venv()
+    assert c["status"] == "fail" and "no-such-package-xyz" in c["summary"]
+    assert c["detail"]["packages"]["pytest"]
+
+
+def test_doctor_required_packages_come_from_requirements():
+    names = cli._required_packages()
+    assert names[0] == "torch"
+    assert {"chromadb", "sentence-transformers", "tree-sitter"} <= set(names)
+
+
+def test_doctor_model_cache(tmp_path, monkeypatch):
+    hub = tmp_path / "hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub))
+    c = cli._doctor_model_cache()
+    assert c["status"] == "fail" and "nomic-ai/CodeRankEmbed" in c["summary"]
+    for repo in cli.MODEL_REPOS:
+        snap = hub / ("models--" + repo.replace("/", "--")) / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        (snap / "config.json").write_text("{}")
+    c = cli._doctor_model_cache()
+    assert c["status"] == "pass"
+    assert c["detail"]["snapshots"]["nomic-ai/CodeRankEmbed"] == ["abc"]

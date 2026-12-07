@@ -59,6 +59,8 @@ A `SessionStart` hook handles the rest automatically: it registers/watches the c
 
 Then pass `--bm25` at query time to use Reciprocal Rank Fusion to merge semantic and keyword results.
 
+**Health check.** `code-search doctor` reports pass or fail for each component: the venv, the model cache, the compute device the model actually loaded on, the daemon, the file watcher, and a test search (the last two only inside an enabled repo). `code-search doctor --json` prints the same report with full detail. It exits non-zero when a component fails. The report is printed locally and sent nowhere.
+
 ## Data
 
 Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARCH_HOME`): the shared venv, the repo registry, per-repo/per-worktree indexes, daemon state, and logs. Enabled repos are otherwise untouched — no files, no `.gitignore` edits, no local settings.
@@ -97,7 +99,7 @@ rm -rf ~/.code-search
 
 ## Releases
 
-Releases are tagged as `vX.Y.Z` (e.g., `v2.0.0`). As of v2.0.0 the tool is distributed as a Claude Code plugin rather than a downloadable `install.sh` — see Install above. The release workflow (`.github/workflows/release.yml`) still packages and publishes the old `install.sh` asset and is currently broken for that reason; it needs to be redesigned around plugin/marketplace publishing before the next tag push.
+Releases are tagged as `vX.Y.Z` (e.g., `v2.0.0`). As of v2.0.0 the tool is distributed as a Claude Code plugin rather than a downloadable `install.sh` (see Install above). Releases are cut by hand; there is no release workflow.
 
 ## How It Works
 

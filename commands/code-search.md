@@ -1,6 +1,6 @@
 ---
 description: Enable, disable, or inspect semantic code search for this repo
-argument-hint: enable | disable [--purge] | status | reindex | gc | setup
+argument-hint: enable | disable [--purge] | status | reindex | gc | setup | doctor [--json]
 ---
 
 Run the deterministic CLI and report its output. Do not perform any
