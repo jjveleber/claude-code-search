@@ -8,6 +8,12 @@ def _maybe_enable_amd_wsl2_gpu():
 
 _maybe_enable_amd_wsl2_gpu()
 
+# Before any import that can pull in huggingface_hub: it reads the offline
+# and telemetry variables once, at import.
+from engine import offline
+
+offline.apply()
+
 import psutil
 
 from chromadb.utils.embedding_functions import EmbeddingFunction
@@ -28,7 +34,13 @@ class HFCodeEmbeddingFunction(EmbeddingFunction):
 
         print(f"Loading model: {model_name}")
         from sentence_transformers import SentenceTransformer
-        st_model = SentenceTransformer(model_name, trust_remote_code=True, device=device)
+        # Remote model code runs only at a pinned revision, and a cached
+        # model loads without asking the Hub anything.
+        revision = offline.MODEL_REVISIONS.get(model_name)
+        st_model = SentenceTransformer(
+            model_name, revision=revision,
+            trust_remote_code=revision is not None,
+            local_files_only=offline.is_cached(model_name), device=device)
         st_model.max_seq_length = 512
         print(f"  Device: {st_model.device}")
         self._st_model = st_model

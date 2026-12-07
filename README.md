@@ -65,6 +65,23 @@ Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARC
 
 > **Dotfile sync warning:** if you sync your home directory (chezmoi, a dotfiles repo, etc.), exclude `~/.code-search` — it holds multi-gigabyte venvs and machine-local indexes/sockets that should not travel between machines.
 
+## Network use
+
+Your code, your queries, and the index never leave the machine. The tool uses the network at two moments and at no other time:
+
+1. **`code-search setup`** runs `pip install`, which downloads the dependencies from PyPI.
+2. **The first model load** downloads the embedding model `nomic-ai/CodeRankEmbed` (about 550 MB) from the Hugging Face Hub into the Hugging Face cache (`~/.cache/huggingface/hub` unless `HF_HOME` or `HF_HUB_CACHE` says otherwise). If `HF_TOKEN` is set in your environment, the Hugging Face client sends it with that download.
+
+After that, everything runs offline:
+
+- Each time the daemon starts it checks, on disk only, whether the model is fully cached. If it is, the daemon sets `HF_HUB_OFFLINE=1` before any Hugging Face library is imported and loads the model from local files only, so it does not check in with the Hub. The one daemon process that performed the download is not in offline mode itself; every later one is.
+- Telemetry is off: `HF_HUB_DISABLE_TELEMETRY=1` for Hugging Face, `anonymized_telemetry=False` for ChromaDB.
+- The CLI, the hooks, and the daemon talk to each other over a Unix socket under `~/.code-search`. Nothing listens on a network port.
+
+**Pinned model code.** CodeRankEmbed ships its own Python model code, which is loaded with `trust_remote_code=True`. The model is pinned to one exact Hub commit (`3c4b60807d71f79b43f3c4363786d9493691f8b1`, in `engine/offline.py`), and that commit fixes both the weights and the code: the two code files (`configuration_hf_nomic_bert.py`, `modeling_hf_nomic_bert.py`) live in the model's own repo, and no other repo supplies code. To review what runs, read those two files at that commit. A model without a pinned commit is never loaded with `trust_remote_code`.
+
+A test (`tests/engine/test_local_only.py`) indexes and searches through a real daemon with every non-Unix socket call in Python set to fail and be recorded, and requires that none was attempted.
+
 ## Migrating from v1
 
 The old per-repo install (five scripts copied into the repo root, a local `.venv-code-search`, hook entries in `.claude/settings.local.json`) is gone. To migrate each old repo, just run:
