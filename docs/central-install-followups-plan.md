@@ -1,5 +1,7 @@
 # Central-install follow-ups — execution plan
 
+> **Superseded 2026-12-06 by `docs/v2-landing-plan.md`.** Read that file instead. This one is kept for history only; its orchestration and "stop and ask for /clear" duties no longer apply.
+
 Post-merge cleanup of PR #27 deferred items. Detail lives in the GitHub issues; this is sequencing + model routing only.
 
 **Principle:** one PR per wave (one review cycle), work inline, tests land with their fix.
