@@ -20,11 +20,17 @@ from pathlib import Path
 from engine import registry
 
 payload = json.load(sys.stdin)
+session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
+# Usage capture first: it depends only on the session state file.
+try:
+    from engine import capture
+    capture.session_ended(payload, session_pid)
+except Exception:
+    pass
 cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 r = registry.resolve(Path(cwd))
 if not r.registered:
     sys.exit(0)
-session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
 
 if not os.environ.get("CODE_SEARCH_SKIP_DAEMON"):   # test escape hatch
     from engine import client

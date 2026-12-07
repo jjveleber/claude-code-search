@@ -37,28 +37,6 @@ if not setup_venv.venv_ok():
           file=sys.stderr)
     sys.exit(0)                     # session proceeds without search
 
-# The long-lived session pid, captured by the wrapping bash script as its
-# own $PPID (see comment there for why python's os.getppid() is wrong).
-session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
-
-if not os.environ.get("CODE_SEARCH_SKIP_DAEMON"):   # test escape hatch
-    from engine import client
-    try:
-        resp = client.watch(cwd, session_pid)
-        if not resp.get("ok"):
-            print(f"code-search: watch failed: {resp.get('error')}",
-                  file=sys.stderr)
-            sys.exit(0)
-    except client.DaemonUnavailable as e:
-        print(f"code-search: daemon unavailable: {e}", file=sys.stderr)
-        sys.exit(0)
-else:
-    # test-only debug line: exposes the pid that WOULD have been registered,
-    # so test_hooks.sh can assert it's the long-lived caller pid and not
-    # python's transient getppid().
-    print(f"code-search: [skip-daemon] session_pid={session_pid}",
-          file=sys.stderr)
-
 protocol = """## Precision Protocol
 
 **Rule:** Before using `Read`, `Grep`, or `Glob` — if the exact file path was \
@@ -77,6 +55,36 @@ not given to you in the current task, run `code-search search "<query>"` first.
 **Search scope:** Production and test code by default; results are labeled \
 `[prod]`, `[test]`, `[doc]`, or `[generated]`. Use `--all` to include docs \
 and generated files. Use `--top N` for more results."""
+
+# The long-lived session pid, captured by the wrapping bash script as its
+# own $PPID (see comment there for why python's os.getppid() is wrong).
+session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
+
+# Usage capture: record the session before the watch call, so a daemon
+# hiccup at session start does not disable capture for the session.
+try:
+    from engine import capture
+    capture.session_started(payload, session_pid, protocol)
+except Exception:
+    pass
+
+if not os.environ.get("CODE_SEARCH_SKIP_DAEMON"):   # test escape hatch
+    from engine import client
+    try:
+        resp = client.watch(cwd, session_pid)
+        if not resp.get("ok"):
+            print(f"code-search: watch failed: {resp.get('error')}",
+                  file=sys.stderr)
+            sys.exit(0)
+    except client.DaemonUnavailable as e:
+        print(f"code-search: daemon unavailable: {e}", file=sys.stderr)
+        sys.exit(0)
+else:
+    # test-only debug line: exposes the pid that WOULD have been registered,
+    # so test_hooks.sh can assert it's the long-lived caller pid and not
+    # python's transient getppid().
+    print(f"code-search: [skip-daemon] session_pid={session_pid}",
+          file=sys.stderr)
 
 print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "SessionStart",

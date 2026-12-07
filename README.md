@@ -90,6 +90,24 @@ Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARC
 
 > **Dotfile sync warning:** if you sync your home directory (chezmoi, a dotfiles repo, etc.), exclude `~/.code-search` — it holds multi-gigabyte venvs and machine-local indexes/sockets that should not travel between machines.
 
+## What is recorded
+
+For enabled repos the tool keeps a local usage log, `~/.code-search/logs/search_usage.jsonl`, so you can later check whether search is working as expected on this machine. It is written by the daemon (one record per search) and by hooks (session start and end, each prompt, and each `Bash`, `Read`, `Grep`, `Glob`, `Edit`, `Write`, `MultiEdit` and `NotebookEdit` call). Sessions in repos that are not enabled are not logged at all. Nothing in the log is ever sent anywhere, and no command exports it.
+
+What the log holds:
+
+- **Repo content:** search queries; the paths and chunk ids of search candidates; the path a tool was pointed at; `Grep` and `Glob` patterns; and, for `Bash`, only the query of a `code-search search`, the pattern of a `grep` or `find` style command, and the in-repo paths such commands and `cat`, `head`, `ls` and the like were given. Paths are stored relative to the repo root.
+- **Identifiers:** hashes of the repo path, the first 16 hex digits of chunk content hashes, the repo's `HEAD` commit, and the session, prompt, agent, tool-call and search ids.
+- **Content-free facts:** timestamps, settings, ranks, scores, line numbers, file types, durations, success flags, tool names, whether a prompt named a file of the repo (yes or no), and the plugin and protocol versions.
+
+Never recorded: prompt text; file contents and edit strings; command output and other tool results; chunk text; the transcript or its path; the hostname; raw `Bash` commands and any of their arguments beyond those listed above; any path outside the repo (it is stored as null, or as `<abs>` inside a pattern).
+
+Not guaranteed: search queries and `grep`, `Glob` and `find` patterns are stored as Claude wrote them. If Claude searches or greps for a secret, or writes a home directory path in the middle of a regex, that string is in the log. The exposure is the same as shell history: the files are mode 0600 under 0700 directories and never leave the machine.
+
+The log rotates at 10 MiB and keeps nine old files (about 100 MiB in all). To turn recording off, put `{"capture": false}` in `~/.code-search/config.json`; it takes effect for searches at once and for hooks at the next session start. To delete what was recorded, remove `~/.code-search/logs/search_usage.jsonl*` at any time; that is always safe. `code-search disable --purge` does not remove a repo's events from the log.
+
+The hooks need Claude Code 2.1.337 or later.
+
 ## Network use
 
 Your code, your queries, and the index never leave the machine. The tool uses the network for two things and nothing else:

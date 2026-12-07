@@ -78,6 +78,16 @@ def test_search_returns_timeout_after_deadline(monkeypatch):
     assert r == {"ok": False, "status": "timeout"}
 
 
+def test_search_sends_session_id_null_by_default(monkeypatch):
+    sent = []
+    monkeypatch.setattr(client, "request",
+                        lambda payload, timeout=60.0: sent.append(payload)
+                        or {"ok": True, "results": []})
+    client.search("/repo", "query")
+    client.search("/repo", "query", session_id="abc")
+    assert [p["session_id"] for p in sent] == [None, "abc"]
+
+
 def test_ensure_daemon_false_without_venv():
     # venv_python() does not exist in the tmp CODE_SEARCH_HOME
     assert client.ensure_daemon() is False

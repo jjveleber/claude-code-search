@@ -261,3 +261,92 @@ def test_index_search_count_hold_the_index_open(tmp_path, monkeypatch):
     ri.search("q")
     assert seen == [1, 1]
     assert ri._users == 0
+
+
+# ---- usage-log trace (schema v2 search record) ------------------------------
+def test_search_trace_candidates_are_ranked_in_fused_order(indexed):
+    _, _, ri, _ = indexed
+    plain = ri.search("user authentication check", n_results=1)
+    trace = {}
+    traced = ri.search("user authentication check", n_results=1, trace=trace)
+    assert traced == plain, "trace must not change the return value"
+    cands = trace["candidates"]
+    assert len(cands) == 3, "every chunk is a candidate, not only the returned"
+    assert [c["rank"] for c in cands] == [1, 2, 3]
+    assert [c["returned"] for c in cands] == [True, False, False]
+    assert [c["sem_rank"] for c in cands] == [1, 2, 3]
+    dists = [c["sem_dist"] for c in cands]
+    assert dists == sorted(dists) and all(isinstance(d, float) for d in dists)
+    assert trace["bm25_active"] is False and trace["filter"] == "file_type"
+    assert trace["n_candidates"] == 3
+    for c in cands:
+        assert set(c) == {"rank", "returned", "chunk_id", "path", "start_line",
+                          "end_line", "file_type", "lang", "hash", "sem_rank",
+                          "sem_dist", "bm25_rank", "bm25_score", "rrf"}
+        assert c["chunk_id"] == c["path"] + "::0"
+        assert c["bm25_rank"] is None and c["bm25_score"] is None
+        assert c["rrf"] is None
+        assert len(c["hash"]) == 16 and int(c["hash"], 16) >= 0
+        assert c["lang"] == "python" and c["file_type"] in ("prod", "test")
+        assert c["start_line"] >= 1 and c["end_line"] >= c["start_line"]
+    assert "block" not in cands[0], "block is the daemon's to compute"
+    # chunk text is never part of the trace
+    assert "admin" not in json.dumps(trace)
+
+
+def test_search_trace_filter_none_with_all_files(indexed):
+    _, _, ri, _ = indexed
+    trace = {}
+    ri.search("authentication", all_files=True, trace=trace)
+    assert trace["filter"] == "none"
+
+
+def test_index_writes_index_meta(indexed):
+    _, idx_dir, ri, _ = indexed
+    meta = json.loads((idx_dir / "index_meta.json").read_text())
+    assert set(meta) == {"indexed_at"}
+    first = meta["indexed_at"]
+    assert len(first) == 24 and first.endswith("Z")
+    time.sleep(0.01)
+    ri.index()
+    again = json.loads((idx_dir / "index_meta.json").read_text())["indexed_at"]
+    assert again > first, "rewritten at the end of every index run"
+
+
+def test_search_trace_with_bm25_is_not_truncated(tmp_path):
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    _git("add", ".", cwd=repo)
+    ri = RepoIndex(repo, tmp_path / "idx")
+    ri.index(use_bm25=True)
+    plain = ri.search("zebra crossing signal", n_results=10, use_bm25=True)
+    trace = {}
+    traced = ri.search("zebra crossing signal", n_results=10, use_bm25=True,
+                       trace=trace)
+    ri.close()
+    assert traced == plain
+    cands = trace["candidates"]
+    assert trace["bm25_active"] is True
+    assert trace["n_candidates"] == 32          # min(10 * 4, 32 chunks)
+    assert len(cands) == 32, "every fused candidate, not just the top 10"
+    assert [c["rank"] for c in cands] == list(range(1, 33))
+    assert [c["returned"] for c in cands] == [True] * 10 + [False] * 22
+    assert all(isinstance(c["rrf"], float) for c in cands)
+    rrfs = [c["rrf"] for c in cands]
+    assert rrfs == sorted(rrfs, reverse=True), "fused order is rrf order"
+    assert sorted(c["bm25_rank"] for c in cands) == list(range(1, 33))
+    assert all(isinstance(c["bm25_score"], float) for c in cands)
+    by_bm25 = sorted(cands, key=lambda c: c["bm25_rank"])
+    assert by_bm25[0]["path"] == "widget.py"
+    scores = [c["bm25_score"] for c in by_bm25]
+    assert scores == sorted(scores, reverse=True)
+    by_sem = sorted(cands, key=lambda c: c["sem_rank"])
+    dists = [c["sem_dist"] for c in by_sem]
+    assert dists == sorted(dists)
+    top = cands[0]
+    assert top["rrf"] == pytest.approx(
+        1.0 / (60 + top["sem_rank"]) + 1.0 / (60 + top["bm25_rank"]))

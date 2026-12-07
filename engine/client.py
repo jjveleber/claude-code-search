@@ -63,7 +63,7 @@ def ensure_daemon() -> bool:
 
 
 def search(repo, query, n_results=5, all_files=False, use_bm25=False,
-           session_id="unknown", warm_deadline=300.0):
+           session_id=None, warm_deadline=300.0):
     payload = {"cmd": "search", "repo": str(repo), "query": query,
                "n_results": n_results, "all_files": all_files,
                "use_bm25": use_bm25, "session_id": session_id}

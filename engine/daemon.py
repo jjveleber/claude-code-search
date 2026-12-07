@@ -3,21 +3,23 @@
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+import uuid
 from pathlib import Path
 
-from engine import paths, registry, repoident
-from engine.repo_index import RepoIndex, clone_index, IndexMissingError
+from engine import paths, registry, repoident, usagelog
+from engine.repo_index import RepoIndex, clone_index, IndexMissingError, RRF_K
 from engine.watcher import IndexQueue, RepoWatch
 
 IDLE_EXIT_SECONDS = 600
 PRUNE_INTERVAL = 60
-LOG_ROTATE_BYTES = 10 * 1024 * 1024
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 HANDLER_DRAIN_TIMEOUT = 5.0   # bounded wait for in-flight handlers at shutdown
 
 
@@ -29,6 +31,16 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def _git_line(root, *args):
+    """Stdout of a short git call, or None on failure or after 2 s."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def acquire_pid_lock(pid_file: Path):
@@ -59,6 +71,7 @@ class Daemon:
         self.shutting_down = threading.Event()
         self._handlers = set()                 # live request-handler threads
         self._handlers_lock = threading.Lock()
+        self.build = usagelog.build_info()     # read once, for the usage log
 
     # ---- model warmup ------------------------------------------------
     def _ensure_model_async(self):
@@ -321,11 +334,13 @@ class Daemon:
             if err is not None:
                 # Model load failed (e.g. offline first download): don't leave
                 # the user polling "warming" to a dead-end timeout.
+                self._log_search_async(r, root, req, "index_error")
                 return {"ok": False, "status": "index_error",
                         "error": f"embedding model unavailable: {err}"}
             return {"ok": False, "status": "warming"}
         ri = self._repo_index(r.repo_id, repoident.repo_root(root))
-        if ri.count() == 0:
+        count = ri.count()
+        if count == 0:
             # "empty" only if THIS repo's first index has finished (or was
             # never queued) — a global active() check would mis-report a
             # genuinely-empty repo as "warming" whenever any OTHER repo is
@@ -335,9 +350,11 @@ class Daemon:
                 return {"ok": False, "status": "warming"}
             err = self.queue.failed(r.repo_id)
             if err:
+                self._log_search_async(r, root, req, "index_error")
                 return {"ok": False, "status": "index_error", "error": err}
             if self.queue.succeeded(r.repo_id):
                 # We indexed it and it really has no indexable files.
+                self._log_search_async(r, root, req, "empty")
                 return {"ok": False, "status": "empty"}
             # count==0 but never indexed this daemon lifetime (fresh restart,
             # or a just-registered worktree). Self-heal: queue the first index
@@ -345,14 +362,17 @@ class Daemon:
             self._queue_index(r.repo_id, repoident.repo_root(root), r.bm25)
             return {"ok": False, "status": "warming"}
         t0 = time.time()
+        trace = {}
         try:
             results = ri.search(
                 req["query"], n_results=req.get("n_results", 5),
                 all_files=req.get("all_files", False),
-                use_bm25=req.get("use_bm25", False))
+                use_bm25=req.get("use_bm25", False), trace=trace)
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
-        self._log_search(r.repo_id, req, results, time.time() - t0)
+        self._log_search_async(
+            r, root, req, "ok" if results else "no_results", results=results,
+            trace=trace, chunks=count, secs=time.time() - t0)
         resp = {"ok": True, "results": results}
         err = self.queue.failed(r.repo_id)
         if err:
@@ -381,23 +401,98 @@ class Daemon:
                 "queue_pending": self.queue.pending()}
 
     # ---- logging --------------------------------------------------------
-    def _log_search(self, rid, req, results, secs):
-        log = paths.logs_dir() / "search_usage.jsonl"
+    def _log_search_async(self, r, root, req, status, results=(), trace=None,
+                          chunks=0, secs=0.0):
+        """Hand one search to the usage log without delaying the response:
+        the record is built and appended on its own thread. That thread is
+        tracked like a request handler so shutdown waits for it (bounded)."""
         try:
-            log.parent.mkdir(parents=True, exist_ok=True)
-            if log.exists() and log.stat().st_size > LOG_ROTATE_BYTES:
-                os.replace(log, log.with_suffix(".jsonl.1"))
-            event = {"timestamp": datetime.now(timezone.utc).isoformat(),
-                     "event_type": "search", "repo_id": rid,
-                     "query": req["query"],
-                     "result_count": len(results),
-                     "latency_ms": int(secs * 1000),
-                     "use_bm25": req.get("use_bm25", False),
-                     "session_id": req.get("session_id", "unknown")}
-            with log.open("a") as f:
-                f.write(json.dumps(event) + "\n")
+            if not usagelog.capture_enabled():
+                return
+            # what only this moment knows: the finish time and the queue state
+            rid = r.repo_id
+            pending = (rid in self.queue.pending()
+                       or self.queue.active_repo() == rid
+                       or bool(self.queue.failed(rid)))
+            args = (r, root, req, status, results, trace or {}, chunks, secs,
+                    usagelog.now_ts(), pending)
+            t = threading.Thread(target=self._log_search, args=args,
+                                 daemon=True)
+            with self._handlers_lock:
+                self._handlers.add(t)
+            t.start()
         except Exception:
             pass
+
+    def _log_search(self, r, root, req, status, results, trace, chunks, secs,
+                    ts, pending):
+        try:
+            session_id = req.get("session_id")
+            if not (isinstance(session_id, str)
+                    and SESSION_ID_RE.fullmatch(session_id)):
+                session_id = None
+            n_results = req.get("n_results", 5)
+            candidates = []
+            if status == "ok":
+                for c in trace.get("candidates", []):
+                    c = dict(c, block=None)
+                    if c["returned"]:
+                        # the printed MATCH that contains this chunk
+                        for i, row in enumerate(results, 1):
+                            if row[0] == c["path"] \
+                                    and row[1] <= c["start_line"] \
+                                    and c["end_line"] <= row[2]:
+                                c["block"] = i
+                                break
+                    candidates.append(c)
+            idx_dir = paths.index_dir(r.repo_id)
+            try:
+                indexed_at = json.loads(
+                    (idx_dir / "index_meta.json").read_text())["indexed_at"]
+            except (OSError, ValueError, KeyError, TypeError):
+                indexed_at = None
+            try:
+                model = (idx_dir / "model.txt").read_text().strip()
+            except OSError:
+                model = None
+            repo_root = repoident.repo_root(root) or root
+            head = _git_line(repo_root, "rev-parse", "HEAD")
+            status_out = _git_line(repo_root, "status", "--porcelain",
+                                   "--untracked-files=no")
+            event = {
+                "v": usagelog.SCHEMA_VERSION, "type": "search", "ts": ts,
+                "session_id": session_id, "repo_id": r.repo_id,
+                "family_id": r.family_id,
+                "search_id": uuid.uuid4().hex,
+                "status": status,
+                "query": req.get("query"),
+                "settings": {
+                    "n_results": n_results,
+                    "all_files": bool(req.get("all_files", False)),
+                    "use_bm25": bool(req.get("use_bm25", False)),
+                    "bm25_active": bool(trace.get("bm25_active", False)),
+                    "bm25_weight": 1.0, "rrf_k": RRF_K,
+                    "n_candidates": trace.get("n_candidates", 0),
+                    "filter": trace.get("filter", "none")},
+                "index": {"indexed_at": indexed_at, "chunks": chunks,
+                          "model": model, "head": head,
+                          "dirty": None if status_out is None
+                          else bool(status_out),
+                          "pending": pending},
+                "build": self.build,
+                "latency_ms": int(secs * 1000),
+                "result_count": len(results) if status == "ok" else 0,
+                "candidates": candidates,
+            }
+            if not usagelog.append(event, block=False):
+                print("[usage-log] search record dropped: log busy or "
+                      "not writable", flush=True)
+        except Exception as e:
+            print(f"[usage-log] search record dropped: {type(e).__name__}",
+                  flush=True)
+        finally:
+            with self._handlers_lock:
+                self._handlers.discard(threading.current_thread())
 
     # ---- housekeeping -----------------------------------------------------
     def prune_loop(self):
@@ -486,6 +581,7 @@ def _handle_conn(daemon, conn):
 
 def main():
     paths.ensure_home()
+    usagelog.secure_dirs()
     lock_fh = acquire_pid_lock(paths.pid_path())
     if lock_fh is None:
         sys.exit(0)   # another daemon holds the lock; never touch its socket

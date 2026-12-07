@@ -120,6 +120,33 @@ def test_search_daemon_unavailable(tmp_path, monkeypatch, capsys):
     assert "daemon unavailable" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("env,expected", [
+    ({}, None),
+    ({"CLAUDE_SESSION_ID": "never-set-by-claude"}, None),
+    ({"CLAUDE_CODE_SESSION_ID": "from-claude"}, "from-claude"),
+    ({"CODE_SEARCH_SESSION_ID": "from-hook",
+      "CLAUDE_CODE_SESSION_ID": "from-claude"}, "from-hook"),
+    ({"CODE_SEARCH_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": "from-claude"},
+     "from-claude"),
+    ({"CODE_SEARCH_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": ""}, None),
+])
+def test_search_sends_session_id_hint(tmp_path, monkeypatch, env, expected):
+    repo = make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    registry.enable(repo)
+    for name in ("CODE_SEARCH_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                 "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    sent = {}
+    monkeypatch.setattr(
+        cli.client, "search",
+        lambda root, query, **kw: sent.update(kw) or {"ok": True, "results": []})
+    assert cli.main(["search", "x"]) == 2
+    assert sent["session_id"] == expected
+
+
 # --- enable --dry-run / daemon-unavailable ---
 
 def test_enable_dry_run_changes_nothing(tmp_path, monkeypatch, capsys):
