@@ -382,8 +382,17 @@ class Daemon:
     def cmd_replay(self, req):
         """Run a query for `insights` (and eval) and return the ranked
         candidates, without chunk text. Read-only: it never registers a
-        worktree, never queues an index, never writes to the usage log."""
-        root = Path(req["repo"])
+        worktree, never queues an index, never writes to the usage log.
+        It does load the embedding model in an idle daemon."""
+        repo, query = req.get("repo"), req.get("query")
+        n_results = req.get("n_results", 5)
+        if not (isinstance(repo, str) and 0 < len(repo) <= 4096
+                and isinstance(query, str) and 0 < len(query) <= 4096
+                and type(n_results) is int and 1 <= n_results <= 50
+                and type(req.get("all_files", False)) is bool
+                and type(req.get("use_bm25", False)) is bool):
+            return {"ok": False, "error": "bad request"}
+        root = Path(repo)
         r = registry.resolve(root)
         if not (r.family_enabled and r.registered):
             return {"ok": False, "error": "not enabled"}
@@ -405,7 +414,7 @@ class Daemon:
                     "status": "index_error" if err is not None else "warming"}
         trace = {}
         try:
-            ri.search(req["query"], n_results=req.get("n_results", 5),
+            ri.search(query, n_results=n_results,
                       all_files=req.get("all_files", False),
                       use_bm25=req.get("use_bm25", False), trace=trace,
                       replay_bm25=True)
@@ -579,6 +588,10 @@ class Daemon:
                 w.stop()
             for ri in to_close:
                 ri.close()
+            with self.lock:
+                live = list(self.indexes.values())
+            for ri in live:
+                ri.drop_idle_replay_bm25()   # memory only replay used
             # A pending/active index job must block idle-exit even with no
             # watches left: RepoIndex.index() computes all embeddings before
             # the first upsert, so killing it mid-job discards everything

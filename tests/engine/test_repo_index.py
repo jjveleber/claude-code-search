@@ -422,3 +422,73 @@ def test_search_trace_bm25_only_candidate_and_filtered_chunk(tmp_path):
         assert c["bm25_score"] is None and isinstance(c["sem_dist"], float)
         assert c["rrf"] == pytest.approx(1.0 / (60 + c["sem_rank"]))
     assert len(bm25_only) + len(sem_only) < len(cands) or sem_only
+
+
+def test_a_slow_replay_bm25_build_blocks_nobody(indexed, monkeypatch):
+    """While a replay builds its in-memory BM25, invalidate_caches() and a
+    live --bm25 search do not wait for it, and a build that an invalidation
+    overtook is not published (review I5)."""
+    import threading
+    import time
+    from engine import repo_index
+    _, _idx_dir, ri, _ = indexed
+    ri.invalidate_caches()
+    started, release = threading.Event(), threading.Event()
+    real = repo_index._tokenize_for_bm25
+
+    def slow(text):
+        if threading.current_thread().name == "replay-build":
+            started.set()
+            assert release.wait(30)
+        return real(text)
+    monkeypatch.setattr(repo_index, "_tokenize_for_bm25", slow)
+    done = {}
+
+    def build():
+        trace = {}
+        ri.search("authenticate", use_bm25=True, trace=trace,
+                  replay_bm25=True)
+        done["bm25_active"] = trace["bm25_active"]
+    t = threading.Thread(target=build, name="replay-build")
+    t.start()
+    assert started.wait(30)
+    try:
+        gen = ri._replay_gen
+        start = time.monotonic()
+        ri.invalidate_caches()                   # the index worker's call
+        real_trace = {}
+        ri.search("authenticate", use_bm25=True, trace=real_trace)
+        waited = time.monotonic() - start
+        assert t.is_alive(), "the replay build is still in flight"
+        assert not ri._bm25_lock.locked() and not ri._replay_lock.locked()
+        assert waited < 5 and real_trace["bm25_active"] is False
+        assert ri._replay_gen == gen + 1
+    finally:
+        release.set()
+        t.join(30)
+    # the replay got its answer, but the overtaken build was not kept
+    assert done == {"bm25_active": True}
+    assert ri._replay_bm25 is None
+    # with no invalidation in between it is kept, and reused
+    ri.search("authenticate", use_bm25=True, trace={}, replay_bm25=True)
+    kept = ri._replay_bm25
+    assert kept is not None
+    ri.search("something else", use_bm25=True, trace={}, replay_bm25=True)
+    assert ri._replay_bm25 is kept
+
+
+def test_replay_bm25_is_dropped_when_idle(indexed, monkeypatch):
+    from engine import repo_index
+    _, _idx_dir, ri, _ = indexed
+    ri.invalidate_caches()
+    ri.search("authenticate", use_bm25=True, trace={}, replay_bm25=True)
+    assert ri._replay_bm25 is not None
+    ri.drop_idle_replay_bm25()                   # used a moment ago: kept
+    assert ri._replay_bm25 is not None
+    now = repo_index.time.monotonic()
+    monkeypatch.setattr(repo_index.time, "monotonic",
+                        lambda: now + repo_index.REPLAY_BM25_IDLE_S + 1)
+    ri.drop_idle_replay_bm25()
+    assert ri._replay_bm25 is None
+    assert repo_index.REPLAY_BM25_MAX_CHUNKS == 20000
+    assert repo_index.REPLAY_BM25_IDLE_S == 60

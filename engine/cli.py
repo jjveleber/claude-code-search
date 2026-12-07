@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from engine import (client, insights, migrate, offline, paths, registry,
+from engine import (client, migrate, offline, paths, registry,
                     repoident, setup_venv)
 
 
@@ -535,10 +535,26 @@ def cmd_insights(args) -> int:
     the daemon and sends nothing anywhere. Any failure prints one fixed
     sentence: a traceback or an exception text could quote the log."""
     try:
+        # imported here: no other subcommand pays for it or depends on it
+        from engine import insights
         return insights.run(args)
     except Exception:
-        print(insights.INTERNAL_ERROR, file=sys.stderr)
+        print(INSIGHTS_ERROR, file=sys.stderr)
         return 1
+
+
+# The same sentence as insights.INTERNAL_ERROR, for when the import fails.
+INSIGHTS_ERROR = "code-search insights: internal error, no report produced"
+
+
+def _int_between(low, high):
+    def parse(text):
+        value = int(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(
+                "must be between %d and %d" % (low, high))
+        return value
+    return parse
 
 
 def main(argv=None) -> int:
@@ -566,11 +582,11 @@ def main(argv=None) -> int:
     drp.add_argument("--json", action="store_true")
     ip = sub.add_parser("insights")
     ip.add_argument("--repo", action="store_true")
-    ip.add_argument("--days", type=int, default=30)
+    ip.add_argument("--days", type=_int_between(1, 3650), default=30)
     ip.add_argument("--json", action="store_true")
     ip.add_argument("--no-replay", action="store_true")
     ip.add_argument("--episodes", action="store_true")
-    ip.add_argument("--limit", type=int, default=20)
+    ip.add_argument("--limit", type=_int_between(1, 1000000), default=20)
 
     args = p.parse_args(argv)
     return {"search": cmd_search, "enable": cmd_enable,

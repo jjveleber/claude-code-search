@@ -183,31 +183,46 @@ def append(event: dict, block: bool = True) -> bool:
                 pass
 
 
+class LogUnreadable(OSError):
+    """A usage log file exists and cannot be opened."""
+
+
+MAX_READ_DAYS = 36500   # more would take the cutoff date before year 1
+
+
 def read_events(days=None):
     """Return (events, skipped): every schema v2 event, oldest first, and the
     number of lines that did not parse or are not v2. `days` keeps only the
-    events of the last N days."""
+    events of the last N days. Reading creates nothing: no directory, no
+    lock file. Raises LogUnreadable for a log file that is there and cannot
+    be opened, which is not the same as no log."""
     log = paths.usage_log_path()
     files = []
     lock_fd = None
     try:
         # Hold the lock only while opening: a rotation renames files, and the
-        # open descriptors keep following the renamed files afterwards.
+        # open descriptors keep following the renamed files afterwards. No
+        # lock file means no writer has run yet: nothing to wait for.
         try:
-            lock_fd = _open_lock()
+            lock_fd = os.open(paths.usage_lock_path(), os.O_RDONLY)
             fcntl.flock(lock_fd, fcntl.LOCK_SH)
         except OSError:
             pass
         for p in [_rotated(log, n) for n in range(KEEP, 0, -1)] + [log]:
             try:
                 files.append(open(p, "rb"))
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 pass
+            except OSError:
+                for f in files:
+                    f.close()
+                raise LogUnreadable("usage log")
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
     cutoff = None
     if days is not None:
+        days = max(0, min(days, MAX_READ_DAYS))
         cutoff = _iso(datetime.now(timezone.utc) - timedelta(days=days))
     events = []
     skipped = 0

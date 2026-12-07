@@ -45,8 +45,14 @@ def test_wilson_against_known_values(k, n, low, high):
     assert got[1] == pytest.approx(high, abs=5e-4)
 
 
-def ranges(lo=0.40, hi=None, min_samples=50):
-    return {"provisional": True, "min_samples": min_samples, "measures": {
+PROVISIONAL = ("Health check (expected ranges are provisional: they come "
+               "from a small\n  benchmark, not from real use, so no verdict "
+               "goes beyond borderline)")
+
+
+def ranges(lo=0.40, hi=None, min_samples=50, provisional=False):
+    return {"provisional": provisional, "min_samples": min_samples,
+            "measures": {
         "hit_rate": {"min": lo, "max": hi},
         "top_result_hit_rate": {"min": 0.15, "max": None},
         "miss_rate": {"min": None, "max": 0.40}}}
@@ -79,7 +85,7 @@ def test_verdict_ok():
     assert measure(rep, "top_result_hit_rate")["verdict"] == "ok"
     assert (rep["health"]["in_range"], rep["health"]["judged"]) == (3, 3)
     text = insights.render_text(rep)
-    assert "Health check (expected ranges are provisional)" in text
+    assert "Health check\n" in text and "provisional" not in text
     assert "Working as expected: 3 of 3 measures in range" in text
     assert "  hit rate               58%   expected at least 40%   ok" in text
     assert "  miss rate              31%   expected at most 40%    ok" in text
@@ -133,7 +139,7 @@ def test_not_enough_data_below_min_samples():
         assert m["value"] is None and m["low"] is None and m["high"] is None
     assert (rep["health"]["in_range"], rep["health"]["judged"]) == (0, 0)
     text = insights.render_text(rep)
-    assert "Not enough data yet: 49 searches logged, 50 needed" in text
+    assert "Not enough data yet: 49 scored searches, 50 needed" in text
     assert "  hit rate                     not enough data (49 of 50)" in text
     assert "Working as expected" not in text
     assert "OUT OF RANGE" not in text
@@ -170,14 +176,96 @@ def test_skip_rate_is_printed_with_no_verdict():
 
 def test_provisional_note_and_bias_sentence_are_always_printed():
     for events in ([], searches(3, 1), searches(100, 58, 31)):
-        text = insights.render_text(insights.build_report(events, ranges()))
-        assert "Health check (expected ranges are provisional)" in text
+        text = insights.render_text(insights.build_report(
+            events, ranges(provisional=True)))
+        assert PROVISIONAL in text
         assert ("Note: hit rate counts opening a returned file, even a "
                 "wrong one. Misses and unopened\n  results include answers "
                 "read straight from the search output.") in text
-    final = dict(ranges(), provisional=False)
-    text = insights.render_text(insights.build_report([], final))
+    text = insights.render_text(insights.build_report([], ranges()))
     assert "provisional" not in text and "Health check\n" in text
+
+
+def test_a_provisional_range_never_says_out_of_range():
+    """The shipped ranges are seeded from a 16-prompt benchmark: until they
+    come from real use, the worst verdict is borderline."""
+    for events in (searches(100, 20), searches(100, 20, 60)):
+        final = insights.build_report(events, ranges())
+        prov = insights.build_report(events, ranges(provisional=True))
+        assert any(m["verdict"].startswith("OUT OF RANGE")
+                   for m in final["health"]["measures"])
+        for a, b in zip(final["health"]["measures"],
+                        prov["health"]["measures"]):
+            assert b["verdict"] == ("borderline" if a["verdict"].startswith(
+                "OUT OF RANGE") else a["verdict"])
+        text = insights.render_text(prov)
+        assert "OUT OF RANGE" not in text and PROVISIONAL in text
+    # and the shipped file is provisional
+    rep = insights.build_report(searches(100, 20, 60), insights.load_ranges())
+    assert "OUT OF RANGE" not in insights.render_text(rep)
+    assert [m["verdict"] for m in rep["health"]["measures"][:3]] == [
+        "borderline", "ok", "borderline"]
+
+
+def test_seeding_source_says_what_was_scored():
+    source = insights.load_ranges()["source"]
+    assert "returned chunks only" in source and "placeholder" in source
+
+
+BAD_RANGES = [
+    {},
+    [],
+    {"provisional": True, "min_samples": 50},
+    {"provisional": True, "min_samples": 50, "measures": {}},
+    {"provisional": True, "min_samples": 50, "measures": []},
+    dict(ranges(), provisional="yes"),
+    dict(ranges(), min_samples=-5),
+    dict(ranges(), min_samples=0),
+    dict(ranges(), min_samples=1.5),
+    dict(ranges(), min_samples=True),
+    dict(ranges(), min_samples="50"),
+    ranges(lo=None),                    # no bound at all
+    ranges(lo="x", hi=7),
+    ranges(lo="0.4"),
+    ranges(lo=True),
+    ranges(lo=1.5),
+    ranges(lo=-0.1),
+    ranges(lo=0.4, hi=7),
+    ranges(lo=0.7, hi=0.4),             # min above max
+    ranges(lo=float("nan")),
+    {"provisional": True, "min_samples": 50, "measures": {
+        "hit_rate": {"min": 0.4, "max": None},
+        "top_result_hit_rate": {"min": 0.15, "max": None}}},   # one missing
+    {"provisional": True, "min_samples": 50, "measures": {
+        "hit_rate": 0.4, "top_result_hit_rate": {"min": 0.15},
+        "miss_rate": {"max": 0.4}}},
+]
+
+
+@pytest.mark.parametrize("bad", BAD_RANGES, ids=range(len(BAD_RANGES)))
+def test_load_ranges_refuses_a_file_it_cannot_judge_with(tmp_path, bad):
+    path = tmp_path / "ranges.json"
+    path.write_text(json.dumps(bad))
+    with pytest.raises(ValueError):
+        insights.load_ranges(path)
+    path.write_text(json.dumps(ranges()))
+    assert insights.load_ranges(path) == ranges()
+
+
+@pytest.mark.parametrize("bad", [
+    {"measures": {}}, {"measures": {"hit_rate": {"min": "x", "max": 7}}},
+    {"min_samples": -5, "measures": []}, {}])
+def test_a_measure_with_no_bound_is_never_ok(bad):
+    """build_report itself, handed ranges that load_ranges would refuse:
+    no bound means no verdict, and nothing is counted as in range."""
+    rep = insights.build_report(searches(60, 60), bad)
+    assert (rep["health"]["in_range"], rep["health"]["judged"]) == (0, 0)
+    assert rep["health"]["min_samples"] == 50
+    for m in rep["health"]["measures"]:
+        assert m["verdict"] == "no_verdict"
+    text = insights.render_text(rep)
+    assert "Working as expected" not in text and "  ok\n" not in text
+    assert "  hit rate              100%   no expected range yet" in text
 
 
 def test_unclear_episodes_are_never_failures():

@@ -582,7 +582,9 @@ Each term has exactly this one definition.
 - **`calls_to_first_edit`** (the plan's one outcome measure): the number of locating calls,
   all actors, in the locating phase. Defined only for episodes with an edit.
 - **`search_unavailable`** (episode flag): the number of search segments over the episode's
-  search attempts is greater than the number of scored searches in the episode. In words:
+  search attempts is greater than the number of scored searches in the episode that were
+  joined to a search attempt (2.4 layer 1). A record placed only by the session hint does
+  not stand in for a lost one. In words:
   Claude tried to search and at least one try produced no usable search (daemon down,
   warming timeout, `empty`, `index_error`, or a failed join).
 
@@ -606,8 +608,12 @@ keep tokens of length at least `TERM_MIN_LEN`.
 (empty for `no_results`).
 
 - **Open of path `p`**: a later `tool` event in the same episode, any actor, that is a Read
-  with `path == p`, a Grep with `path == p`, or a Bash event with a segment of `type` `"read"` whose
+  with `path == p` and `ok` true, a Grep with `path == p` and `ok` true, or a Bash event with a
+  segment of `type` `"read"` whose
   `cmd` is in `OPEN_CMDS = {cat, head, tail, less, sed, awk}` and whose `paths` contain `p`.
+  A failed Read or Grep showed nothing, so it is not an open and earns no credit. A Bash
+  event counts whatever its `ok`: the exit status of a compound command does not say
+  whether one segment showed the file.
   Read segments with `cmd` `ls`, `wc` or `tree` are locating calls but not opens: they do
   not show content.
 - **Credit**: an open or an edit of `p` is credited to the most recent earlier scored search
@@ -634,6 +640,15 @@ keep tokens of length at least `TERM_MIN_LEN`.
     case-insensitively;
   - (c) *edited elsewhere*: `S` is the last scored search before the episode's first edit,
     and the edited path is not in `R(S)`.
+
+  The Bash call that ran `S` (its search attempt) is not itself a "next locating call":
+  otherwise every search would be its own re-search. Only the one search segment of `S` is
+  left out, though. What follows it **inside the same Bash call** counts: for (a), the next
+  search record joined to the same attempt (`code-search search A; code-search search B`),
+  with the same time rules; for (b), a grep or find segment after the segment of `S`
+  (`code-search search X; grep X`). The segment of `S` is the search segment whose pattern
+  equals the stored query after normalising case and whitespace; when none does, no
+  segment of that call is used for (b).
 - **Unopened**: not a hit and not a miss.
 
 Each scored search has exactly one **outcome**: `strong_hit`, `hit`, `miss`, `unopened`
@@ -661,7 +676,7 @@ locating phase that are Grep, Glob, or Bash with a grep or find segment, with at
 | 4 | `unclear` (reason `unopened_no_edit`) | Has a scored search, none of the above. |
 | 5 | `good_skip` | No scored search, and (episode `named_file` is true or the locating phase has at most `GOOD_SKIP_MAX` locating calls). |
 | 6 | `under_use` | No scored search, thrash, the first edit exists at path `F` with `created` not true, and **replay confirms**: replaying at least one thrash pattern as a query with default settings returns `F` among the returned candidates. |
-| 7 | `unclear` | No scored search, anything else. Reason: `thrash_no_edit`, `thrash_created_file`, `thrash_not_confirmed`, `replay_unavailable`, `replay_excluded` (4.3), or `many_calls`. |
+| 7 | `unclear` | No scored search, anything else. Reason: `thrash_no_edit`, `thrash_created_file`, `thrash_not_confirmed`, `replay_unavailable`, `replay_excluded`, `replay_cap`, `repo_gone` (the last four: 4.3), or `many_calls`. |
 
 - **Skip**: an episode with labels 5, 6 or 7.
 - `over_use` is a likelihood. Reports word it as "likely over-use".
@@ -677,7 +692,7 @@ locating phase that are Grep, Glob, or Bash with a grep or find segment, with at
 | top-result hit rate | scored searches with `hit_rank == 1` / `N_s` |
 | miss rate | scored searches with outcome `miss` / `N_s` |
 | skip rate | skip episodes / `N_e` |
-| under-use rate | `under_use` episodes / (`N_e` minus the `replay_excluded` episodes, 4.3). Not computed when any thrash episode could not be replayed (`replay_unavailable`). |
+| under-use rate | `under_use` episodes / (`N_e` minus the `replay_excluded`, `replay_cap` and `repo_gone` episodes, 4.3). Not computed when the daemon gave no answer for a thrash episode (`replay_unavailable`). |
 | over-use rate | scored searches inside `over_use` episodes / `N_s` |
 
 ### 2.9 What is decided at capture time
@@ -748,9 +763,17 @@ code-search insights [--repo] [--days N] [--json] [--no-replay]
 code-search insights --episodes [--repo] [--days N] [--limit N]
 ```
 
-- Default scope: every enabled repo on the machine, aggregated. `--repo` limits to the family
-  of the current directory. No output names a repo either way.
-- `--days N`: only events from the last N days. Default 30.
+- Default scope: every event in the log for the window, aggregated. That includes repos
+  that were disabled or removed since: the log is the record of what happened. When the
+  window holds events of a `repo_id` that is not in the registry, the report says so in
+  one fixed line with the count (`Includes N events from repos that are no longer in the
+  registry.`, JSON `counts.unregistered_events`). `--repo` limits to the family of the
+  current directory. No output names a repo either way.
+- `--days N`: only events from the last N days, 1 to 3650 (argparse rejects anything else
+  with a usage error, exit 2). Default 30. It is a rolling window of N times 24 hours, and
+  the dates in the header are UTC; the report says both
+  (`Window: the last N days, rolling. Dates are UTC.`).
+- `--limit N` (with `--episodes`): at least 1.
 - `--json`: the same report as one JSON object. Same content contract as the text report.
 - `--no-replay`: skip replay (4.3).
 - Exit code 0 whenever the report was produced, including "out of range" and "not enough
@@ -758,6 +781,14 @@ code-search insights --episodes [--repo] [--days N] [--limit N]
 - **Error path.** The whole command body runs inside one `try/except Exception`. On any
   exception it prints exactly `code-search insights: internal error, no report produced` to
   stderr and exits 1. No traceback, no exception text: either could quote a log line.
+  `engine.insights` is imported inside that `try`, so an import error takes the same path
+  and no other subcommand pays for the import.
+- A usage log file that exists and cannot be opened (permissions, a directory in its
+  place) is not "no usage": the command prints `code-search insights: usage log not
+  readable` to stderr and exits 1.
+- The read path creates nothing: no `logs/` directory and no `usage.lock`. It takes the
+  shared lock only when the lock file already exists.
+- A ranges file that fails validation (4.5) takes the error path.
   `tune` does the same with its own name.
 - Runs under any python3 from 3.9, stdlib only. Never starts the daemon.
 
@@ -789,22 +820,54 @@ A finding is printed only when its sample is large enough. Categories:
 | Finding | Computation | Shown when | Likely cause (fixed text) |
 |---|---|---|---|
 | Miss rate by query style | miss rate for `identifier` and for `natural-language` scored searches | each style has at least 20 | If identifier exceeds natural-language by 15 points or more: "semantic-only retrieval is weak on exact identifiers; BM25 may help" |
-| BM25 replay | for missed searches with a resolution file: replay the query with BM25 on; count where the resolution file is among the returned candidates | at least 10 such searches replayed | attached to the finding above |
-| Where misses concentrate | among misses with a resolution file: share per `lang` and per `file_type`; categories with share of at least 25% and at least 5 misses, top 3 | at least 10 such misses | `doc` or `generated`: "default search scope excludes these; `--all` includes them". `unknown`, `yaml`, `toml`, `json`, `ini`, `config`: "config and data files chunk and embed poorly". Otherwise: "retrieval quality for this language" |
+| BM25 replay | for missed searches with a resolution file: replay the query twice, without BM25 and with it; count where the resolution file is among the returned candidates **only with BM25** (today's index holds the edit, so a target that plain semantic search returns now says nothing about BM25). Printed with the sentence "Replay uses the current index, so this is an upper bound." | at least 10 such searches replayed both ways | attached to the finding above |
+| Where misses concentrate | among misses with a resolution file: share per `lang` and per `file_type`; categories with share of at least 25% and at least 5 misses, top 3 | at least 10 such misses | Decided by the largest listed category, passing over `prod` and `test` (they say where a file lives, not why it was missed). `doc` or `generated`: "default search scope excludes these; `--all` includes them". `unknown`, `yaml`, `toml`, `json`, `ini`, `config`: "config and data files chunk and embed poorly". Another language: "retrieval quality for this language". Only `prod` or `test` listed: no cause line |
 | Top result ignored | among hits: share with `hit_rank >= TOP_IGNORED_RANK` | at least 20 hits | "ranking: the right file is returned but not first; input for a future rerank" |
 | Under-use | under-use rate; median `calls_to_first_edit` for episodes with a scored search versus without; share of `under_use` episodes whose first locating call is among the first 2 tool events of the session | at least 20 episodes, and the under-use rate is computable (2.8). Otherwise the line reads `Under-use: not evaluated (replay unavailable)` | "instructions: the Precision Protocol is not being followed"; if the early share is at least 50%: "mostly at session start: check the session-start injection" |
 | Over-use | over-use rate, split by sub-reason; share of scored searches with `prompt_named_file` | at least 20 scored searches | "instructions: say when not to search" |
 | Outcome measure | median `calls_to_first_edit`, all episodes with an edit | at least 10 such episodes | none |
 
 **Replay** (used by the BM25 finding and by the `under_use` rule): `insights` sends
-`{"cmd": "replay", ...}` to the daemon (4.7) with a 120 s request timeout, only if the daemon
-already answers `ping`. It never spawns the daemon. The repo path for a `repo_id` comes from
-the registry: `reg["repos"][family_id]["worktrees"][repo_id]["path"]`. Replay is
-"unavailable" for an item when the daemon is not running, the answer is not `ok`, the
-`repo_id` is no longer in the registry, or its path does not exist. The report says
-`replay: unavailable (daemon not running)` or `replay: N of M queries replayed`. Replay is
-capped at 200 queries per run, most recent first; thrash episodes are replayed before
-BM25-finding queries.
+`{"cmd": "replay", ...}` to the daemon (4.7), only if the daemon already answers `ping`. It
+never spawns the daemon. The report says `replay: unavailable (daemon not running)`,
+`replay: off (--no-replay)` or `replay: N of M queries replayed`.
+
+Which path is asked. The path for a `repo_id` comes from the registry:
+`reg["repos"][family_id]["worktrees"][repo_id]["path"]`. When that worktree left the
+registry or the disk, or the daemon answers `not enabled` or `empty` for it, the query runs
+on another worktree of the same family (the main path first): stored paths are
+repo-relative, so the answer means the same. The family of a `repo_id` that is not in the
+registry is taken from the log events. Only when no worktree of the family can answer is
+the item **repo gone**.
+
+Limits, so one run stays bounded and one kind of replay cannot starve the other:
+
+| Limit | Value | What happens at the limit |
+|---|---|---|
+| Requests per kind of replay (thrash patterns; BM25-finding queries, two requests each) | 200 each (`REPLAY_CAP`), most recent first | the rest are **not sent** |
+| One request | 30 s (`REPLAY_TIMEOUT_S`) | replay **stops**: nothing more is sent in this run. Line: `replay: stopped after a request timed out; the rest were not sent` |
+| All requests of a run | 120 s (`REPLAY_DEADLINE_S`), checked before each request | the rest are **not sent**. Line: `replay: stopped at the time limit; the rest were not sent` |
+| A daemon that answers `warming` | one wait per run of at most 20 s, asking again every 2 s | if still warming, replay **stops**. Line: `replay: daemon warming (a replay makes an idle daemon load its model), run again` |
+
+A replay request makes an idle daemon load its embedding model (4.7). That is the one
+side effect of `insights` on a running daemon besides the in-memory BM25 of 4.7; the README
+and the warming line state it.
+
+What an unanswered item means for the `under_use` rule (2.8 rule 7). A thrash episode that
+no pattern confirmed gets the first reason that applies:
+
+| Reason | When | Effect on the under-use rate |
+|---|---|---|
+| `replay_unavailable` | the daemon gave no usable answer for a pattern: no daemon, `--no-replay`, an error answer, a timeout, still warming, or replay had stopped | the rate is **not evaluated**: `Under-use: not evaluated (replay unavailable)` |
+| `repo_gone` | no worktree of the family can answer | leaves the denominator. `N episodes left out: their repo is no longer enabled or has no index.` (JSON `values.repo_gone`) |
+| `replay_cap` | a pattern was not sent: the cap or the time limit was reached | leaves the denominator. `N episodes left out: the replay limit was reached before them.` (JSON `values.capped`) |
+| `replay_excluded` | a pattern holds `<abs>` (below) | leaves the denominator. (JSON `values.excluded`) |
+| `thrash_not_confirmed` | every pattern was replayed and none returned `F` | counted as not under-use |
+
+So "not evaluated (replay unavailable)" is printed only when the daemon really did not
+answer. The 20-episode threshold applies to the denominator that is left. The replay line
+adds `, C not sent (replay limit reached)` when C > 0 distinct requests were not sent (JSON
+`replay.capped`); `replay.stopped` is null, `timeout`, `deadline` or `warming`.
 
 **Text that holds `<abs>` is never replayed.** A stored search `query` or thrash pattern
 that contains `<abs>` had a term replaced at capture time (2.6), so it is not the text that
@@ -865,10 +928,13 @@ Target shape of the text report:
 ```
 code-search insights: 2026-12-06 to 2026-12-20, 14 sessions, 212 searches, 96 episodes
 
-Health check (expected ranges are provisional)
-Working as expected: 2 of 3 measures in range
+Window: the last 30 days, rolling. Dates are UTC.
+
+Health check (expected ranges are provisional: they come from a small
+  benchmark, not from real use, so no verdict goes beyond borderline)
+Working as expected: 3 of 3 measures in range
   hit rate               58%   expected at least 40%   ok
-  top-result hit rate     9%   expected at least 15%   OUT OF RANGE (low)
+  top-result hit rate     9%   expected at least 15%   borderline
   miss rate              31%   expected at most 40%    ok
   skip rate              35%   no expected range yet
 Note: hit rate counts opening a returned file, even a wrong one. Misses and unopened
@@ -877,7 +943,8 @@ Note: hit rate counts opening a returned file, even a wrong one. Misses and unop
 Findings
 Identifier queries: 41% miss rate (n=58)
   vs natural-language queries: 27% (n=154)
-  replay with BM25 on: 15 of 24 missed targets returned
+  replay with BM25 on: 9 of 24 missed targets are returned only with BM25.
+  Replay uses the current index, so this is an upper bound.
   likely cause: semantic-only retrieval is weak on exact identifiers; BM25 may help
 Misses concentrate in: yaml (31%), toml (26%)
   likely cause: config and data files chunk and embed poorly
@@ -892,16 +959,25 @@ Likely over-use: 9% of searches. 7% prompt named a file, 2% results never opened
   likely cause: instructions: say when not to search
 
 Capture check: ok (212 searches, 204 attributed, 3,410 tool events, 2 episodes with search unavailable, 0 unreadable lines)
-replay: 24 of 24 queries replayed
+replay: 108 of 108 queries replayed
 Unclear episodes: 11. Review locally with: code-search insights --episodes
+versions: schema 2, tool 2.0.0, commit 0a1b2c3, protocol 0d201a98
 ```
 
-`--json` keys: `window {first, last, days}`, `counts {sessions, searches, searches_attributed, scored_searches, episodes, search_unavailable_episodes, tool_events, skipped_lines}`,
-`health {provisional, in_range, judged, measures: [{name, value, n, low, high, min, max, verdict, concentrates: [label]}]}`,
+`--json` keys: `window {first, last, days}`, `counts {sessions, searches, searches_attributed, scored_searches, episodes, search_unavailable_episodes, tool_events, skipped_lines, unregistered_events, labels {label: n}, unclear_reasons {reason: n}}`,
+`health {provisional, in_range, judged, min_samples, measures: [{name, value, n, low, high, min, max, verdict, concentrates: [label]}]}`,
 `findings: [{id, values: {...numbers and labels...}, likely_cause_id}]`,
-`capture_check {status}`, `replay {available, replayed, requested, excluded}`,
+`capture_check {status}`, `replay {available, replayed, requested, excluded, capped, stopped, disabled}`,
 `versions {schema, build_version, build_commits: [hex], protocols: [8 hex]}`.
-All values are numbers, booleans, null, or labels from the closed vocabularies.
+All values are numbers, booleans, null, or labels from the closed vocabularies. A hex
+string passes only as a commit of 7 to 12 characters under `build_commits` or as an 8-hex
+protocol version under `protocols`: anywhere else it is replaced by `other`.
+
+Cleaned events are a type of their own inside `insights` (a dict subclass). A log line
+parses to a plain dict, so no field of a log line can make it pass for an event that was
+already cleaned; a line that cannot be used is counted in `skipped_lines`. A timestamp
+needs no fraction, or 3 or 6 fraction digits (what `datetime.fromisoformat` reads on
+Python 3.9), so the same line is usable or not on every supported Python.
 
 ### 4.5 Health check
 
@@ -943,8 +1019,9 @@ reads MATCH order, which is path order. So step 10 does this, **after** `cmd_rep
 
 1. Repair `eval/unit.py` `run_unit_eval` to get ranked results from the daemon `replay`
    command through `engine.client.request`, with `--repo-path` as the repo. Ranked file list
-   = candidate paths in `rank` order, de-duplicated. Remove the BROKEN comments it fixes.
-   Scoring functions are unchanged.
+   = paths of the **returned** candidates in `rank` order, de-duplicated: a behavioural hit
+   is only possible on a chunk the search printed, so candidates that were not returned are
+   not scored. Remove the BROKEN comments it fixes. Scoring functions are unchanged.
 2. Run it on `eval/benchmarks/cpython.json` (16 scoreable entries: 7 with `expected_files`,
    9 with `expected_search_targets`) against the cpython sandbox, top 5. Record `E_hit` =
    `hit_rate` and `E_top1` = share of entries with reciprocal rank 1.
@@ -952,8 +1029,27 @@ reads MATCH order, which is path order. So step 10 does this, **after** `cmd_rep
    `top_result_hit_rate.min = round(E_top1 - 0.20, 2)`, each clamped to `[0.05, 0.95]`.
    `miss_rate.max` stays the placeholder `0.40`: miss rate is not the complement of hit rate
    (unopened exists), so it is not derived from the benchmark.
-4. `source` becomes `"hit_rate and top_result_hit_rate: eval/benchmarks/cpython.json unit eval, top 5, <date>, <commit>, minus 0.20; miss_rate: placeholder"`.
+4. `source` becomes `"hit_rate and top_result_hit_rate: eval/benchmarks/cpython.json unit eval, top 5, returned chunks only, <date>, <commit>, minus 0.20; miss_rate: placeholder"`.
 5. `provisional` stays `true` for v2.0.0.
+
+Result of the v2.0.0 run (2026-12-07, a clean copy of the cpython sandbox tree, 167,267
+chunks): 13 of 16 hit, 5 of 16 at rank 1, so `hit_rate.min = 0.61` and
+`top_result_hit_rate.min = 0.11`.
+
+**A provisional range never says `OUT OF RANGE`.** The seeded minimum is likely too high
+for real use: behavioural hit rate also loses every answer read straight from the output
+and every unopened search, which the benchmark cannot, and the Wilson lower bound of 13/16
+is itself 0.57. So while `provisional` is true, a verdict that would be `OUT OF RANGE` is
+`borderline`, and the header says why: `Health check (expected ranges are provisional: they
+come from a small benchmark, not from real use, so no verdict goes beyond borderline)`.
+The seeded numbers stay; they become binding when a release sets `provisional` to false.
+
+**The ranges file is validated on load.** `load_ranges` raises (and the command takes the
+error path of 4.1) unless: `provisional` is a bool; `min_samples` is an int of at least 1;
+`measures` holds `hit_rate`, `top_result_hit_rate` and `miss_rate`, each with at least one
+bound; every bound is a number in `[0, 1]`; `min <= max` when both are set. A range with a
+missing or mistyped bound would otherwise call every value `ok`. `build_report` itself,
+given a measure with no bound, gives it no verdict and does not count it as judged.
 
 Caveat, kept in the file's `source` and in this spec: benchmark hit@5 on 16 task prompts is
 a different quantity from behavioural hit rate, and the 0.20 slack is a judgment. If the
@@ -973,7 +1069,7 @@ eval cannot be run before release, or step 10 (b) is cut, the placeholders ship 
 
 Summary line: `Working as expected: X of Y measures in range`, where Y counts measures with
 enough data and X counts `ok` and `borderline`. With none judged:
-`Not enough data yet: N searches logged, 50 needed`. Under an out-of-range miss rate, the
+`Not enough data yet: N scored searches, 50 needed`. Under an out-of-range miss rate, the
 "misses concentrate in" line from 4.3 is repeated when available.
 
 ### 4.6 Capture check
@@ -993,9 +1089,14 @@ Request: `{"cmd": "replay", "repo": "<abs path>", "query": "...", "n_results": 5
 (`repo` string, `query` string, `n_results` int, `all_files` bool, `use_bm25` bool; step 11
 adds `bm25_weight` float).
 
+- Arguments are checked first: `repo` and `query` are non-empty strings of at most 4096
+  characters, `n_results` is an int from 1 to 50, `all_files` and `use_bm25` are bools. A
+  bad request gets `{"ok": false, "error": "bad request"}`, never exception text.
 - Same resolution and model checks as `cmd_search`, but it never registers a worktree, never
   queues an index, and **never writes to the usage log**. It calls `RepoIndex.search` with a
-  `trace` dict and returns the trace.
+  `trace` dict and returns the trace. Like `cmd_search`, it starts the model load in a daemon
+  that has not loaded it yet and answers `warming` meanwhile: `insights` discloses this
+  (4.3).
 - Response: `{"ok": true, "candidates": [{"rank": int, "path": string, "start_line": int, "end_line": int, "returned": bool, "file_type": string, "lang": string}]}`,
   no chunk text. Or `{"ok": false, "status": "warming" | "empty" | "index_error" | "bm25_unavailable"}`.
 - `use_bm25: true` when no `bm25_corpus.json` exists: the daemon builds a BM25 index in
@@ -1003,8 +1104,17 @@ adds `bm25_weight` float).
   `RepoIndex._replay_bm25`, cleared by `invalidate_caches()`. It is used only by replay.
   The normal `_bm25` cache and `_load_bm25` are untouched, so a real search never fuses a
   corpus that is not on disk. Nothing is written to disk. If the collection has more than
-  `REPLAY_BM25_MAX_CHUNKS = 50000` chunks, the answer is `bm25_unavailable`.
-- Callers use an explicit request timeout of 120 s (`client.request` defaults to 30 s).
+  `REPLAY_BM25_MAX_CHUNKS = 20000` chunks, the answer is `bm25_unavailable`.
+- Cost of that build, and how it is contained. Measured on 60-line chunks: 20,000 chunks
+  take about 2 s to build and hold about 370 MB (5,000: 0.5 s, 90 MB; 50,000: 5 s, 920 MB,
+  which is why the cap is 20,000). The build runs outside every lock and is published under
+  a lock of its own (`_replay_lock`) only if `invalidate_caches()` did not run meanwhile (a
+  generation counter), so a live `--bm25` search and the index worker never wait for it.
+  The cache is dropped by `invalidate_caches()` and by the daemon's prune loop once no
+  replay has used it for `REPLAY_BM25_IDLE_S = 60` seconds, so the memory does not stay
+  after `insights` has finished.
+- `insights` uses a request timeout of 30 s and a limit of 120 s for all its requests (4.3).
+  `eval/unit.py` keeps its own 120 s request timeout: a first BM25 build can be slow.
 
 ### 4.8 Episode review
 
@@ -1032,7 +1142,19 @@ episode 3 of 11: unclear (unopened_no_edit)   2026-12-19 14:02   repo: <main_pat
 
 It shows only what the log holds: no prompt text and no file contents exist to show. It has
 no `--json` and no file output. It is not covered by the default output contract. A test
-asserts the LOCAL ONLY line is present first and last.
+asserts the LOCAL ONLY line is present first and last. An error exit of `--episodes` (the
+fixed error sentence, the `--json` rejection, "not a git repository") prints the LOCAL ONLY
+line on stderr after its message.
+
+**Nothing from the log reaches the terminal raw.** Every log-derived string in this view
+goes through one of three functions: quoted and escaped as a JSON string with
+`ensure_ascii` (queries, patterns, paths, the registry path of the repo); cut to a short
+length and escaped the same way without the quotes (first 8 of the session id, first 4 of
+an agent id, a tool name up to 12, a segment `cmd` up to 40); or mapped to a closed set,
+else `unknown` (`status`: `ok`, `no_results`, `empty`, `index_error`; `file_type`: `prod`,
+`test`, `doc`, `generated`). So the output is ASCII, holds no control character, cannot
+forge a line, and a lone surrogate in the log cannot stop it. A test puts an escape
+sequence and a lone surrogate in each field in turn.
 
 ## 5. Replay tuning (step 11)
 

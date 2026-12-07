@@ -15,7 +15,7 @@ def _cand(rank, path, returned=True):
             "returned": returned, "file_type": "prod", "lang": "c"}
 
 
-def test_ranked_files_follow_rank_order_and_drop_repeats():
+def test_ranked_files_are_returned_chunks_in_rank_order_without_repeats():
     candidates = [
         _cand(2, "llvm/lib/Target/X86/X86ISelLowering.cpp"),
         _cand(1, "llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp"),
@@ -25,8 +25,7 @@ def test_ranked_files_follow_rank_order_and_drop_repeats():
     assert ranked_files(candidates) == [
         "llvm/lib/CodeGen/SelectionDAG/LegalizeVectorOps.cpp",
         "llvm/lib/Target/X86/X86ISelLowering.cpp",
-        "other.cpp",
-    ]
+    ]                    # other.cpp was a candidate that was never printed
     assert ranked_files([]) == []
 
 

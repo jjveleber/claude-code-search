@@ -1232,3 +1232,47 @@ def test_stored_query_equals_the_hook_search_pattern(monkeypatch, tmp_path,
     assert seg["pattern"] == rec["query"]
     if any(w.startswith(("/", "~", "..")) for w in " ".join(words).split()):
         assert "<abs>" in rec["query"]
+
+
+@pytest.mark.parametrize("change", [
+    {"query": None}, {"query": 7}, {"query": ""}, {"query": ["q"]},
+    {"query": "q" * 4097}, {"repo": None}, {"repo": 7}, {"repo": ""},
+    {"n_results": "5"}, {"n_results": 0}, {"n_results": -1},
+    {"n_results": 51}, {"n_results": 1000000}, {"n_results": 2.5},
+    {"n_results": True}, {"n_results": None}, {"all_files": "yes"},
+    {"all_files": 1}, {"use_bm25": "CANARYVALUE"}, {"use_bm25": None},
+])
+def test_replay_refuses_a_bad_request_with_a_fixed_error(monkeypatch,
+                                                         tmp_path, change):
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    req = dict({"cmd": "replay", "repo": str(repo), "query": "q"}, **change)
+    assert d.handle(req) == {"ok": False, "error": "bad request"}
+    assert ri.calls == []
+    missing = {"cmd": "replay", "repo": str(repo)}
+    assert d.handle(missing) == {"ok": False, "error": "bad request"}
+    assert d.handle({"cmd": "replay", "query": "q"}) == {
+        "ok": False, "error": "bad request"}
+    # the bounds themselves are fine
+    assert d.handle(dict(req, repo=str(repo), query="q" * 4096,
+                         n_results=50, all_files=True, use_bm25=True))["ok"]
+    assert d.handle({"cmd": "replay", "repo": str(repo), "query": "q",
+                     "n_results": 1})["ok"]
+    d.queue.stop()
+
+
+def test_prune_loop_drops_idle_replay_caches(monkeypatch, tmp_path):
+    class Counting(_FakeReplayRI):
+        dropped = 0
+
+        def drop_idle_replay_bm25(self):
+            Counting.dropped += 1
+    ri = Counting()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    assert d.indexes[reg.repo_id] is ri
+    waits = iter([False, True])
+    monkeypatch.setattr(d.shutting_down, "wait", lambda t: next(waits))
+    monkeypatch.setattr(d, "_persist_watches", lambda: None)
+    d.prune_loop()
+    assert Counting.dropped == 1
+    d.queue.stop()

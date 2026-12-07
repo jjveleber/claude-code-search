@@ -9,7 +9,7 @@ from engine import insights
 
 REPO = "aaaaaaaaaaaaaaaa"
 FAMILY = "bbbbbbbbbbbbbbbb"
-RANGES = {"provisional": True, "min_samples": 1, "measures": {
+RANGES = {"provisional": False, "min_samples": 1, "measures": {
     "hit_rate": {"min": 0.40, "max": None},
     "top_result_hit_rate": {"min": 0.15, "max": None},
     "miss_rate": {"min": None, "max": 0.40}}}
@@ -753,8 +753,8 @@ def test_replay_unavailable_means_under_use_is_not_evaluated():
     assert "Under-use: not evaluated (replay unavailable)" in text
     assert "replay: unavailable (daemon not running)" in text
     assert rep["replay"] == {"available": False, "replayed": 0,
-                             "requested": 0, "excluded": 0,
-                             "disabled": False}
+                             "requested": 0, "excluded": 0, "capped": 0,
+                             "stopped": None, "disabled": False}
     text = insights.render_text(report(thrash(), replay_off=True))
     assert "replay: off (--no-replay)" in text
 
@@ -764,7 +764,8 @@ def test_replay_cap_limits_the_queries_sent():
     replay = insights.Replay(lambda *a: calls.append(a) or [], cap=2)
     ep = one(thrash(), replay)
     assert len(calls) == 2 and (replay.requested, replay.replayed) == (2, 2)
-    assert (ep["label"], ep["reason"]) == ("unclear", "replay_unavailable")
+    assert (ep["label"], ep["reason"]) == ("unclear", "replay_cap")
+    assert replay.capped == 1
 
 
 
@@ -873,14 +874,14 @@ def test_measures_match_hand_computed_values():
         "sessions": 1, "searches": 4, "searches_attributed": 4,
         "scored_searches": 4, "episodes": 6,
         "search_unavailable_episodes": 1, "tool_events": 12,
-        "skipped_lines": 3,
+        "skipped_lines": 3, "unregistered_events": 0,
         "labels": {"good_use": 2, "retrieval_failure": 1, "over_use": 0,
                    "good_skip": 1, "under_use": 0, "unclear": 2},
         "unclear_reasons": {
             "search_unavailable": 1, "unopened_no_edit": 1,
             "thrash_no_edit": 0, "thrash_created_file": 0,
             "thrash_not_confirmed": 0, "replay_unavailable": 0,
-            "replay_excluded": 0,
+            "replay_excluded": 0, "replay_cap": 0, "repo_gone": 0,
             "many_calls": 0}}
     got = {m["name"]: (m["value"], m["n"]) for m in rep["health"]["measures"]}
     assert got == {"hit_rate": (0.5, 4), "top_result_hit_rate": (0.25, 4),
@@ -924,16 +925,17 @@ def test_finding_miss_rate_by_query_style_and_its_threshold():
     assert f["values"] == {
         "identifier_miss_rate": 0.5, "identifier_n": 20,
         "natural_language_miss_rate": 0.0, "natural_language_n": 20,
-        "bm25_replayed": 10, "bm25_returned": 10}
+        "bm25_replayed": 10, "bm25_added": 10}
     assert f["likely_cause_id"] == "bm25"
-    # ten missed searches, one distinct query: asked once
-    assert rep["replay"] == {"available": True, "replayed": 1,
-                             "requested": 1, "excluded": 0,
-                             "disabled": False}
+    # ten missed searches, one distinct query: asked once each way
+    assert rep["replay"] == {"available": True, "replayed": 2,
+                             "requested": 2, "excluded": 0, "capped": 0,
+                             "stopped": None, "disabled": False}
     text = insights.render_text(rep)
     assert "Identifier queries: 50% miss rate (n=20)" in text
     assert "  vs natural-language queries: 0% (n=20)" in text
-    assert "  replay with BM25 on: 10 of 10 missed targets returned" in text
+    assert "  replay with BM25 on: 10 of 10 missed targets are returned " \
+           "only with BM25." in text
     assert "likely cause: semantic-only retrieval is weak on exact " \
            "identifiers; BM25 may help" in text
     # where the misses concentrate: 10 misses, all resolved in a yaml file
@@ -1005,7 +1007,7 @@ def test_finding_under_use_threshold_and_text():
     f = finding(rep, "under_use")
     assert f["values"] == {
         "evaluated": True, "rate": 0.25, "n": 20, "excluded": 0,
-        "under_use_episodes": 5,
+        "capped": 0, "repo_gone": 0, "under_use_episodes": 5,
         "median_calls_without_search": 3, "median_calls_with_search": 1,
         "early_share": 0.2}
     assert f["likely_cause_id"] == "protocol"
@@ -1183,3 +1185,290 @@ def test_events_are_read_defensively():
     assert rep["counts"]["scored_searches"] == 2
     assert rep["health"]["measures"][0]["value"] == 0.5
     insights.render_text(rep)
+
+
+# ---- replay limits and what they are called (review I2, I6) -------------------
+def thrash_ep(log, at, i):
+    log.grep(at + 5, "alpha %d" % i)
+    log.glob(at + 6, "beta %d" % i)
+    log.grep(at + 7, "gamma %d" % i)
+    log.edit(at + 20, "target.py")
+
+
+def confirms_on_gamma(repo_id, query, use_bm25):
+    return [{"path": "target.py" if query.startswith("gamma") else "no.py",
+             "returned": True}]
+
+
+def test_episodes_past_the_cap_are_left_out_not_called_unavailable():
+    # 30 thrash episodes, 3 patterns each, most recent first: a cap of 60
+    # checks 20 of them. The other 10 are not a daemon problem.
+    replay = insights.Replay(confirms_on_gamma, cap=60)
+    rep = report(many(30, thrash_ep), replay)
+    assert rep["counts"]["labels"]["under_use"] == 20
+    assert rep["counts"]["unclear_reasons"]["replay_cap"] == 10
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    f = finding(rep, "under_use")
+    assert (f["values"]["evaluated"], f["values"]["n"], f["values"]["capped"],
+            f["values"]["rate"]) == (True, 20, 10, 1.0)
+    assert rep["replay"] == {"available": True, "replayed": 60,
+                             "requested": 60, "excluded": 0, "capped": 30,
+                             "stopped": None, "disabled": False}
+    text = insights.render_text(rep)
+    assert "Under-use: not evaluated" not in text
+    assert "  10 episodes left out: the replay limit was reached before " \
+           "them." in text
+    assert "replay: 60 of 60 queries replayed, 30 not sent (replay limit " \
+           "reached)" in text
+
+
+def test_thrash_and_bm25_replays_have_separate_budgets():
+    def one_ep(log, at, i):
+        if i < 12:
+            log.search(at + 10, "parseConfig value %d" % i, A)
+            log.edit(at + 500, "settings.yaml")          # a miss to replay
+        else:
+            thrash_ep(log, at, i)
+    kinds = []
+    replay = insights.Replay(lambda rid, q, bm25: kinds.append(bm25) or [
+        {"path": "settings.yaml", "returned": True}], cap=24)
+    report(many(40, one_ep), replay)
+    # 28 thrash episodes want 84 requests and get 24; the 12 missed searches
+    # still get their 24 (each one without and with BM25)
+    assert kinds.count(True) == 12 and len(kinds) == 48
+    assert replay.requested == 48
+
+
+def test_a_repo_that_is_gone_leaves_the_denominator():
+    def replay(repo_id, query, use_bm25):
+        if repo_id == "gone":
+            return insights.REPO_GONE
+        return confirms_on_gamma(repo_id, query, use_bm25)
+    log = many(21, thrash_ep)
+    old = Log(session="sess-old", repo="gone",
+              start=log.start - timedelta(days=2))
+    old.prompt(0, "A")
+    thrash_ep(old, 0, 99)
+    log.events = old.events + log.events
+    rep = report(log, replay)
+    assert rep["counts"]["unclear_reasons"]["repo_gone"] == 1
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    f = finding(rep, "under_use")
+    assert (f["values"]["evaluated"], f["values"]["n"],
+            f["values"]["repo_gone"], f["values"]["under_use_episodes"]) == (
+        True, 21, 1, 21)
+    text = insights.render_text(rep)
+    assert "Under-use: not evaluated" not in text
+    assert "  1 episodes left out: their repo is no longer enabled or has " \
+           "no index." in text
+    (ep,) = [e for e in episodes(log, replay) if e["repo_id"] == "gone"]
+    assert (ep["label"], ep["reason"]) == ("unclear", "repo_gone")
+
+
+@pytest.mark.parametrize("answer,line", [
+    (insights.TIMEOUT,
+     "replay: stopped after a request timed out; the rest were not sent"),
+    (insights.WARMING,
+     "replay: daemon warming (a replay makes an idle daemon load its model), "
+     "run again"),
+])
+def test_nothing_is_sent_after_a_timeout_or_a_warming_answer(answer, line):
+    calls = []
+    replay = insights.Replay(lambda *a: calls.append(a) or answer)
+    rep = report(many(25, thrash_ep), replay)
+    assert len(calls) == 1 and replay.stopped == answer
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 25
+    assert finding(rep, "under_use")["values"] == {"evaluated": False}
+    assert rep["replay"]["stopped"] == answer
+    text = insights.render_text(rep)
+    assert "Under-use: not evaluated (replay unavailable)" in text
+    assert "replay: 0 of 1 queries replayed\n" + line in text
+
+
+def test_replay_stops_at_the_deadline_of_the_run():
+    now = [0.0]
+
+    def slow(repo_id, query, use_bm25):
+        now[0] += 10.0                   # every request takes ten seconds
+        return confirms_on_gamma(repo_id, query, use_bm25)
+    replay = insights.Replay(slow, deadline_s=120.0, clock=lambda: now[0])
+    rep = report(many(30, thrash_ep), replay)
+    # requests start at 0, 10, ... 120 s: 13 are sent, then no more
+    assert replay.requested == 13 and replay.stopped == "deadline"
+    reasons = rep["counts"]["unclear_reasons"]
+    assert reasons["replay_unavailable"] == 0 and reasons["replay_cap"] == 26
+    assert rep["counts"]["labels"]["under_use"] == 4
+    text = insights.render_text(rep)
+    assert "replay: stopped at the time limit; the rest were not sent" in text
+    assert "Under-use: not evaluated" not in text
+
+
+def test_replay_says_why_it_returned_nothing():
+    replay = insights.Replay(lambda rid, q, b: {
+        "ok": [], "gone": insights.REPO_GONE, "bad": 7}.get(q), cap=4)
+    assert replay("r", "ok", False) == [] and replay.last is None
+    assert replay("r", "gone", False) is None and replay.last == "repo_gone"
+    assert replay("r", "bad", False) is None and replay.last == "unavailable"
+    assert replay("r", "none", False) is None and replay.last == "unavailable"
+    assert replay("r", "more", False) is None and replay.last == "cap"
+    assert replay("r", "gone", False) is None and replay.last == "repo_gone"
+    assert (replay.requested, replay.replayed, replay.capped) == (4, 1, 1)
+    # the other kind has a budget of its own
+    assert replay("r", "ok", True, kind="bm25") == []
+    assert insights.Replay()("r", "q", False) is None
+
+
+# ---- review round: scoring rules ------------------------------------------------
+def test_a_log_line_cannot_pass_for_a_cleaned_event():
+    """A raw line with a `_t` key is one more unusable line, not a crash."""
+    log = Log()
+    log.prompt(0, "A")
+    log.search(10, "first query", A)
+    log.read(12, "a.py")
+    forged = [{"v": 2, "ts": log.ts(13), "_t": 1},
+              {"v": 2, "ts": log.ts(14), "_t": 1, "type": "tool",
+               "session_id": "sess-1"}]
+    rep = insights.build_report(log.events + forged, RANGES)
+    assert rep["counts"]["skipped_lines"] == 2
+    assert rep["counts"]["labels"]["good_use"] == 1
+    assert rep["counts"]["tool_events"] == 2
+    tasks = insights.build_tasks(log.events + forged)
+    assert sum(len(tk["events"]) for tk in tasks) == 2
+
+
+def test_second_search_in_the_same_bash_call_is_a_research():
+    log = Log()
+    log.prompt(0, "A")
+    log.record(10, "first query", A, session=None)
+    log.record(11, "other words", A, session=None)
+    log.attempt(11.2, "first query", "other words")
+    first, second = one(log)["scored"]
+    assert (first["outcome"], second["outcome"]) == ("miss", "unopened")
+
+
+def test_same_term_grep_after_the_search_in_the_same_bash_call():
+    log = Log()
+    log.prompt(0, "A")
+    log.record(10, "widget factory", A, session=None)
+    log.bash(10.2, [("search", "code-search search", "widget factory", []),
+                    ("grep", "grep", "widget", [])])
+    assert one(log)["scored"][0]["outcome"] == "miss"
+    # a grep before the search in the same call is not a signal
+    log = Log()
+    log.prompt(0, "A")
+    log.record(10, "widget factory", A, session=None)
+    log.bash(10.2, [("grep", "grep", "widget", []),
+                    ("search", "code-search search", "widget factory", [])])
+    assert one(log)["scored"][0]["outcome"] == "unopened"
+
+
+def test_a_failed_read_or_grep_is_not_an_open():
+    log = Log()
+    log.prompt(0, "A")
+    log.search(10, "some words here", A)
+    log.read(12, "a.py", ok=False)
+    log.grep(13, "zzzz", path="b.py", ok=False)
+    ep = one(log)
+    assert ep["scored"][0]["outcome"] == "unopened"
+    assert ep["label"] == "unclear"
+    log.read(14, "a.py")
+    assert one(log)["label"] == "good_use"
+
+
+def test_a_hint_placed_record_does_not_hide_a_lost_search():
+    log = Log()
+    log.prompt(0, "A")
+    log.attempt(10, "the lost query")              # no record came back
+    log.record(400, "unrelated words", A)           # placed by session hint
+    log.read(402, "a.py")
+    ep = one(log)
+    assert ep["search_unavailable"] is True
+    assert (ep["label"], ep["reason"]) == ("unclear", "search_unavailable")
+
+
+def test_bm25_finding_counts_only_what_bm25_adds():
+    def one_ep(log, at, i):
+        ident = i < 20
+        log.search(at + 10, "parseConfig value %d" % i if ident
+                   else "where is config parsed", A)
+        if ident and i % 2 == 0:
+            log.edit(at + 500, "settings.yaml")
+        else:
+            log.read(at + 12, "a.py")
+
+    def replay(repo_id, query, use_bm25):
+        # today's index returns the target for 4 of the 10 queries either
+        # way; BM25 adds 3 more
+        n = int(query.split()[-1])
+        found = n < 8 or (use_bm25 and n < 14)
+        return [{"path": "settings.yaml" if found else "no.py",
+                 "returned": True}]
+    rep = report(many(40, one_ep), replay)
+    values = finding(rep, "miss_by_style")["values"]
+    assert (values["bm25_replayed"], values["bm25_added"]) == (10, 3)
+    assert "bm25_returned" not in values
+    assert rep["replay"]["requested"] == 20
+    assert ("  replay with BM25 on: 3 of 10 missed targets are returned only "
+            "with BM25.\n  Replay uses the current index, so this is an "
+            "upper bound.") in insights.render_text(rep)
+
+
+def test_concentration_cause_comes_from_the_largest_category():
+    def one_ep(log, at, i):
+        log.search(at + 10, "some words here", A)
+        log.edit(at + 500, "src/mod%d.py" % i if i < 12
+                 else "conf/app%d.json" % i if i < 18 else "notes/n%d.md" % i)
+    f = finding(report(many(20, one_ep)), "miss_concentration")
+    assert [c["label"] for c in f["values"]["categories"]] == [
+        "prod", "python", "json"]
+    assert f["likely_cause_id"] == "language"      # python, not json
+
+    def only_prod(log, at, i):
+        log.search(at + 10, "some words here", A)
+        log.edit(at + 500, "src/mod%d.%s" % (i, "py rb go ts c".split()[i % 5]))
+    f = finding(report(many(20, only_prod)), "miss_concentration")
+    assert [c["label"] for c in f["values"]["categories"]] == ["prod"]
+    assert f["likely_cause_id"] is None
+
+
+def test_events_of_repos_outside_the_registry_are_counted_and_said():
+    log = Log()
+    log.prompt(0, "A")
+    log.search(10, "some words here", A)
+    log.read(12, "a.py")
+    rep = report(log, known_repos={REPO}, days=30)
+    assert rep["counts"]["unregistered_events"] == 0
+    text = insights.render_text(rep)
+    assert "no longer in the registry" not in text
+    assert "Window: the last 30 days, rolling. Dates are UTC." in text
+    rep = report(log, known_repos={"cccccccccccccccc"})
+    assert rep["counts"]["unregistered_events"] == 4
+    assert rep["counts"]["labels"]["good_use"] == 1     # still used
+    assert "Includes 4 events from repos that are no longer in the " \
+           "registry." in insights.render_text(rep)
+
+
+def test_timestamps_need_three_or_six_fraction_digits():
+    """What datetime.fromisoformat reads on every supported Python, so a
+    line is usable on 3.9 exactly when it is on 3.12."""
+    good = ["2026-12-01T10:00:00Z", "2026-12-01T10:00:00.123Z",
+            "2026-12-01T10:00:00.123456Z"]
+    bad = ["2026-12-01T10:00:00.1Z", "2026-12-01T10:00:00.12Z",
+           "2026-12-01T10:00:00.1234Z", "2026-12-01T10:00:00.12345Z"]
+    events = [{"v": 2, "type": "session_start", "ts": ts, "session_id": "s"}
+              for ts in good + bad]
+    rep = insights.build_report(events, RANGES)
+    assert rep["counts"]["skipped_lines"] == len(bad)
+
+
+def test_hex_strings_pass_only_as_short_commits_and_protocols():
+    log = Log()
+    ev = log.session_start(0)
+    ev["build"] = {"version": "2.0.0", "commit": REPO}       # a 16-hex id
+    log.session_start(1)
+    rep = report(log)
+    assert rep["versions"]["build_commits"] == ["001d0eb"]
+    assert insights._seal({"status": REPO, "build_commits": [REPO, "001d0eb"],
+                           "protocols": ["0123abcd", "001d0eb"]}) == {
+        "status": "other", "build_commits": ["other", "001d0eb"],
+        "protocols": ["0123abcd", "other"]}

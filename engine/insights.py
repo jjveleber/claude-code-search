@@ -13,6 +13,7 @@ import math
 import re
 import statistics
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -43,9 +44,18 @@ UNDER_USE_MIN = 20        # episodes
 EARLY_SHARE = 0.5
 OVER_USE_MIN = 20         # scored searches
 OUTCOME_MIN = 10          # episodes with an edit
-REPLAY_CAP = 200          # replay queries per run
+REPLAY_CAP = 200          # replay queries per run, for each kind of replay
 ABS_MARK = "<abs>"        # capture put this in place of a path term
-REPLAY_TIMEOUT_S = 120.0
+REPLAY_TIMEOUT_S = 30.0   # one replay request
+REPLAY_DEADLINE_S = 120.0  # all replay requests of one run
+REPLAY_WARM_WAIT_S = 20.0  # one bounded wait for a warming daemon, per run
+REPLAY_WARM_POLL_S = 2.0
+
+# What a replay callable may return in place of a candidate list. None
+# means the daemon gave no usable answer.
+REPO_GONE = "repo_gone"   # no enabled, indexed worktree of the family is left
+TIMEOUT = "timeout"       # the request timed out: no more are sent
+WARMING = "warming"       # the daemon was still warming after the wait
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 OPEN_CMDS = ("cat", "head", "tail", "less", "sed", "awk")
@@ -58,11 +68,17 @@ LABELS = ("good_use", "retrieval_failure", "over_use", "good_skip",
           "under_use", "unclear")
 UNCLEAR_REASONS = ("search_unavailable", "unopened_no_edit", "thrash_no_edit",
                    "thrash_created_file", "thrash_not_confirmed",
-                   "replay_unavailable", "replay_excluded", "many_calls")
+                   "replay_unavailable", "replay_excluded", "replay_cap",
+                   "repo_gone", "many_calls")
+# thrash episodes that could not be checked for a reason that says nothing
+# about the daemon: they leave the under-use denominator and are counted
+LEFT_OUT_REASONS = ("replay_excluded", "replay_cap", "repo_gone")
 OVER_USE_REASONS = ("named_file", "unopened")
 REVIEW_LABELS = ("retrieval_failure", "under_use", "over_use", "unclear")
 QUERY_STYLES = ("identifier", "natural-language")
 FILE_TYPES = ("prod", "test", "doc", "generated")
+SEARCH_STATUS = ("ok", "no_results", "empty", "index_error")
+REPLAY_STOPS = ("timeout", "deadline", "warming")
 LANGUAGES = tuple(sorted(set(LANG_MAP.values()) | {"unknown"}))
 CONFIG_LANGS = ("unknown", "yaml", "toml", "json", "ini", "config")
 MEASURES = ("hit_rate", "top_result_hit_rate", "miss_rate", "skip_rate")
@@ -88,13 +104,14 @@ CAUSES = {
 }
 _VOCAB = frozenset(OUTCOMES + LABELS + UNCLEAR_REASONS + OVER_USE_REASONS
                    + QUERY_STYLES + FILE_TYPES + LANGUAGES + MEASURES
-                   + VERDICTS + CAPTURE_STATUS + FINDING_IDS
+                   + VERDICTS + CAPTURE_STATUS + FINDING_IDS + REPLAY_STOPS
                    + tuple(CAUSES))
 
 # ---- fixed sentences ---------------------------------------------------------
 LOCAL_ONLY = ("LOCAL ONLY: this output contains queries and file paths from "
               "this machine. Do not copy it off this machine.")
 INTERNAL_ERROR = "code-search insights: internal error, no report produced"
+LOG_UNREADABLE = "code-search insights: usage log not readable"
 MEASURE_NAMES = {"hit_rate": "hit rate",
                  "top_result_hit_rate": "top-result hit rate",
                  "miss_rate": "miss rate", "skip_rate": "skip rate"}
@@ -109,10 +126,15 @@ _T = {
     "head": "code-search insights: {first} to {last}, {sessions} sessions, "
             "{searches} searches, {episodes} episodes",
     "head_empty": "code-search insights: no usage recorded yet",
+    "window": "Window: the last {days} days, rolling. Dates are UTC.",
+    "unregistered": "Includes {n} events from repos that are no longer in "
+                    "the registry.",
     "health": "Health check",
-    "health_prov": "Health check (expected ranges are provisional)",
+    "health_prov": "Health check (expected ranges are provisional: they "
+                   "come from a small\n  benchmark, not from real use, so "
+                   "no verdict goes beyond borderline)",
     "working": "Working as expected: {x} of {y} measures in range",
-    "not_enough": "Not enough data yet: {n} searches logged, {need} needed",
+    "not_enough": "Not enough data yet: {n} scored searches, {need} needed",
     "at_least": "expected at least {v}",
     "at_most": "expected at most {v}",
     "between": "expected {lo} to {hi}",
@@ -126,7 +148,9 @@ _T = {
     "no_findings": "Findings: none yet (not enough data)",
     "style": "Identifier queries: {a} miss rate (n={na})\n"
              "  vs natural-language queries: {b} (n={nb})",
-    "bm25": "  replay with BM25 on: {k} of {n} missed targets returned",
+    "bm25": "  replay with BM25 on: {k} of {n} missed targets are returned "
+            "only with BM25.\n  Replay uses the current index, so this is "
+            "an upper bound.",
     "concentrate": "Misses concentrate in: {cats}",
     "top": "Top result ignored, rank {rank} or lower opened instead: {v} of "
            "hits (n={n})",
@@ -139,6 +163,10 @@ _T = {
     "under_none": "Under-use: not evaluated (replay unavailable)",
     "under_excluded": "  {n} episodes left out: a term was removed at "
                       "capture, so they are not replayed.",
+    "under_cap": "  {n} episodes left out: the replay limit was reached "
+                 "before them.",
+    "under_gone": "  {n} episodes left out: their repo is no longer enabled "
+                  "or has no index.",
     "early_cause": "  mostly at session start: check the session-start "
                    "injection",
     "over": "Likely over-use: {v} of searches. {a} prompt named a file, {b} "
@@ -154,6 +182,13 @@ _T = {
     "replay_off": "replay: off (--no-replay)",
     "replay": "replay: {n} of {m} queries replayed",
     "replay_excluded": ", {k} excluded (a term was removed at capture)",
+    "replay_capped": ", {k} not sent (replay limit reached)",
+    "replay_timeout": "replay: stopped after a request timed out; the rest "
+                      "were not sent",
+    "replay_deadline": "replay: stopped at the time limit; the rest were "
+                       "not sent",
+    "replay_warming": "replay: daemon warming (a replay makes an idle "
+                      "daemon load its model), run again",
     "unclear": "Unclear episodes: {n}. Review locally with: code-search "
                "insights --episodes",
     "versions": "versions: schema {schema}, tool {tool}, commit {commits}, "
@@ -189,6 +224,12 @@ WHY = {
                        "changing terms, a term was removed from one call "
                        "at capture so it is not replayed, and no other "
                        "call returned the edited file",
+    "replay_cap": "no search, several grep or glob calls with changing "
+                  "terms, the replay limit was reached before under-use "
+                  "could be checked",
+    "repo_gone": "no search, several grep or glob calls with changing "
+                 "terms, the repo is no longer enabled or has no index so "
+                 "under-use could not be checked",
     "many_calls": "no search, more than 2 locating calls before the first "
                   "edit, no thrash",
 }
@@ -207,10 +248,12 @@ ALLOWED_WORDS = frozenset(_words(
     *_T.values(), *CAUSES.values(), *MEASURE_NAMES.values(),
     *CAPTURE_TEXT.values(), *_VOCAB))
 
-_HEX_RE = re.compile(r"[0-9a-f]{7,40}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{7,12}")
 _PROTOCOL_RE = re.compile(r"[0-9a-f]{8}")
 _VERSION_RE = re.compile(r"[0-9]{1,4}(\.[0-9]{1,4}){0,3}")
-_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z")
+# 3 or 6 fraction digits: all that datetime.fromisoformat reads before 3.11
+_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3}|\.\d{6})?Z")
 
 
 def _label(value, vocabulary):
@@ -244,22 +287,27 @@ def _parse_ts(ts):
         return None
 
 
+class _Event(dict):
+    """A cleaned event. A log line parses to a plain dict, never to this, so
+    nothing in the log can pass for an event that was already cleaned."""
+
+
 def _clean_event(ev):
     """One raw log event as a dict with known types, or None when it cannot
     be used. Unknown fields are ignored, missing ones get a neutral value."""
+    if isinstance(ev, _Event):
+        return ev
     if not isinstance(ev, dict):
         return None
-    if "_t" in ev:
-        return ev
     typ = ev.get("type")
     t = _parse_ts(ev.get("ts"))
     if t is None or not isinstance(typ, str) or typ not in EVENT_TYPES:
         return None
-    out = {"type": typ, "ts": ev["ts"], "_t": t,
-           "session_id": _str(ev.get("session_id")),
-           "repo_id": _str(ev.get("repo_id")) or "",
-           "family_id": _str(ev.get("family_id")) or "",
-           "build": _dict(ev.get("build"))}
+    out = _Event({"type": typ, "ts": ev["ts"], "_t": t,
+                  "session_id": _str(ev.get("session_id")),
+                  "repo_id": _str(ev.get("repo_id")) or "",
+                  "family_id": _str(ev.get("family_id")) or "",
+                  "build": _dict(ev.get("build"))})
     if typ == "search":
         settings = _dict(ev.get("settings"))
         cands = []
@@ -366,7 +414,8 @@ def is_attempt(e) -> bool:
 
 def _open_paths(e):
     if e["tool"] in ("Read", "Grep"):
-        return [e["path"]] if e["path"] is not None else []
+        # a failed call showed nothing, so it is not an open
+        return [e["path"]] if e["ok"] and e["path"] is not None else []
     paths = []
     for s in _segments(e, ("read",)):
         if s["cmd"] in OPEN_CMDS:
@@ -524,16 +573,35 @@ def join_searches(tasks, events) -> list:
 # ---- replay ------------------------------------------------------------------
 class Replay:
     """Wraps the replay callable `(repo_id, query, use_bm25) -> list of
-    candidate dicts, or None when unavailable` with the per-run cap and the
-    counts the report prints. With no callable every replay is unavailable."""
+    candidate dicts, or None when unavailable` with the limits of one run
+    and the counts the report prints. With no callable every replay is
+    unavailable. The callable may also return REPO_GONE, TIMEOUT or WARMING.
 
-    def __init__(self, fn=None, cap=REPLAY_CAP):
+    Limits: `cap` requests for each `kind` of replay ("thrash" for the
+    under-use rule, "bm25" for the BM25 finding), so one cannot starve the
+    other; `deadline_s` for all requests together; nothing is sent after the
+    first TIMEOUT or WARMING.
+
+    After a call that returned None, `last` says why: "unavailable" (no
+    daemon, no usable answer, timeout, warming), "cap" (the cap or the
+    deadline was reached, the request was not sent) or "repo_gone"."""
+
+    def __init__(self, fn=None, cap=REPLAY_CAP, deadline_s=REPLAY_DEADLINE_S,
+                 clock=time.monotonic):
         self.fn = fn
         self.cap = cap
+        self.deadline_s = deadline_s
         self.requested = 0
         self.replayed = 0
         self.excluded = 0
+        self.capped = 0           # distinct requests not sent: cap or deadline
+        self.stopped = None       # None or one of REPLAY_STOPS
+        self.last = None
+        self._clock = clock
+        self._start = None
+        self._sent = {}
         self._cache = {}
+        self._capped = set()
         self._excluded = set()
 
     def excludes(self, repo_id, query) -> bool:
@@ -546,23 +614,42 @@ class Replay:
         self.excluded = len(self._excluded)
         return True
 
-    def __call__(self, repo_id, query, use_bm25):
+    def __call__(self, repo_id, query, use_bm25, kind="thrash"):
         key = (repo_id, query, use_bm25)
         if key in self._cache:
-            return self._cache[key]
-        if self.fn is None or self.requested >= self.cap:
+            res, self.last = self._cache[key]
+            return res
+        if self.fn is None or self.stopped in ("timeout", "warming"):
+            self.last = "unavailable"
             return None
+        now = self._clock()
+        if self._start is None:
+            self._start = now
+        if self.stopped is None and now - self._start > self.deadline_s:
+            self.stopped = "deadline"
+        if self.stopped == "deadline" or self._sent.get(kind, 0) >= self.cap:
+            self._capped.add(key)
+            self.capped = len(self._capped)
+            self.last = "cap"
+            return None
+        self._sent[kind] = self._sent.get(kind, 0) + 1
         self.requested += 1
         try:
             res = self.fn(repo_id, query, use_bm25)
         except Exception:
             res = None
+        why = "unavailable"
         if isinstance(res, list):
-            res = [c for c in res if isinstance(c, dict)]
+            res, why = [c for c in res if isinstance(c, dict)], None
             self.replayed += 1
+        elif isinstance(res, str) and res == REPO_GONE:
+            res, why = None, "repo_gone"
+        elif isinstance(res, str) and res in (TIMEOUT, WARMING):
+            self.stopped, res = res, None
         else:
             res = None
-        self._cache[key] = res
+        self._cache[key] = (res, why)
+        self.last = why
         return res
 
 
@@ -639,20 +726,39 @@ def _score_searches(ep):
         # the actor's later calls; the search's own Bash call is not one
         later = [e for e in events if e["actor"] == s["actor"]
                  and e["_t"] > t_s and e is not own]
+
+        def is_research(s2):
+            rec2 = s2["rec"]
+            dt = rec2["_t"] - t_s
+            return rec2["status"] in SCORED_STATUS and 0 <= dt and (
+                dt <= RESEARCH_WINDOW_S or (
+                    dt <= MISS_WINDOW_S
+                    and tokens & query_tokens(rec2["query"])))
+        # What follows the search's own segment inside its own Bash call:
+        # only that one segment is the search itself.
+        own_later, own_patterns = [], []
+        if own is not None:
+            mine = by_attempt.get(id(own), [])
+            own_later = mine[next(i for i, x in enumerate(mine)
+                                  if x is s) + 1:]
+            segs = own["bash"]["segments"]
+            at = next((i for i, g in enumerate(segs) if g["type"] == "search"
+                       and g["pattern"] is not None
+                       and _norm(g["pattern"]) == _norm(rec["query"])), None)
+            if at is not None:
+                own_patterns = [g["pattern"] for g in segs[at + 1:]
+                                if g["type"] in ("grep", "find")
+                                and g["pattern"] is not None]
         # (a) re-search: the same actor's next locating call is a search
-        researched = False
-        nxt = next((e for e in later if is_locating(e)), None)
-        if nxt is not None and is_attempt(nxt):
-            for s2 in by_attempt.get(id(nxt), []):
-                rec2 = s2["rec"]
-                dt = rec2["_t"] - t_s
-                if rec2["status"] in SCORED_STATUS and 0 <= dt and (
-                        dt <= RESEARCH_WINDOW_S or (
-                            dt <= MISS_WINDOW_S
-                            and tokens & query_tokens(rec2["query"]))):
-                    researched = True
+        if own_later:
+            researched = is_research(own_later[0])
+        else:
+            nxt = next((e for e in later if is_locating(e)), None)
+            researched = nxt is not None and is_attempt(nxt) and any(
+                is_research(s2) for s2 in by_attempt.get(id(nxt), []))
         # (b) same-term grep
-        same_term = False
+        same_term = any(tok in p.lower() for p in own_patterns
+                        for tok in tokens)
         for e in later:
             if e["_t"] - t_s > MISS_WINDOW_S or e["tool"] == "Glob":
                 continue
@@ -710,7 +816,10 @@ def _make_episode(tasks):
         "locating_calls": len(locating),
         "first_locating": next(e for e in events if is_locating(e)),
         "calls_to_first_edit": len(locating) if first_edit else None,
-        "search_unavailable": segments > len(scored),
+        # only records joined to an attempt answer for a search segment: a
+        # record placed by the session hint does not stand in for a lost one
+        "search_unavailable": segments > sum(
+            s["attempt"] is not None for s in scored),
         "thrash": False, "thrash_patterns": [],
         "label": None, "reason": None,
     }
@@ -765,20 +874,22 @@ def _confirm_under_use(ep, replay):
     """Rule 6: replay the thrash patterns as queries with default settings.
     under_use when one returns the edited file."""
     edit = ep["first_edit"]
-    unavailable = excluded = False
+    whys = set()
     for pattern in ep["thrash_patterns"]:
         if replay.excludes(edit["repo_id"], pattern):
-            excluded = True
+            whys.add("excluded")
             continue
         res = replay(edit["repo_id"], pattern, False)
         if res is None:
-            unavailable = True
+            whys.add(replay.last)
         elif edit["path"] in _returned_paths(res):
             ep["label"] = "under_use"
             return
     ep["label"] = "unclear"
-    ep["reason"] = "replay_unavailable" if unavailable \
-        else "replay_excluded" if excluded else "thrash_not_confirmed"
+    ep["reason"] = next((reason for why, reason in (
+        ("unavailable", "replay_unavailable"), ("repo_gone", "repo_gone"),
+        ("cap", "replay_cap"), ("excluded", "replay_excluded"))
+        if why in whys), "thrash_not_confirmed")
 
 
 def _edit_first(task) -> bool:
@@ -822,8 +933,27 @@ def build_episodes(tasks, replay=None) -> list:
 
 # ---- health check (spec 4.5) -------------------------------------------------
 def load_ranges(path=None) -> dict:
+    """The ranges file, checked. ValueError when it cannot be trusted: a
+    range with a missing or mistyped bound would call every value fine."""
     path = path or Path(__file__).with_name("health_ranges.json")
-    return json.loads(Path(path).read_text())
+    ranges = json.loads(Path(path).read_text())
+    if not isinstance(ranges, dict) \
+            or not isinstance(ranges.get("provisional"), bool) \
+            or _int(ranges.get("min_samples")) is None \
+            or ranges["min_samples"] < 1 \
+            or not isinstance(ranges.get("measures"), dict):
+        raise ValueError("health ranges")
+    for name in JUDGED:
+        r = ranges["measures"].get(name)
+        if not isinstance(r, dict):
+            raise ValueError("health ranges")
+        lo, hi = r.get("min"), r.get("max")
+        if (lo is None and hi is None) \
+                or (lo is not None and _bound(lo) is None) \
+                or (hi is not None and _bound(hi) is None) \
+                or (lo is not None and hi is not None and lo > hi):
+            raise ValueError("health ranges")
+    return ranges
 
 
 def wilson(k, n):
@@ -843,14 +973,20 @@ def _bound(v):
     return None
 
 
-def _verdict(k, n, lo, hi, min_samples):
-    """(value, low, high, verdict) of one judged measure."""
+def _verdict(k, n, lo, hi, min_samples, provisional=False):
+    """(value, low, high, verdict) of one judged measure. With no bound
+    there is nothing to judge against: never "ok". A provisional range
+    never gives more than "borderline"."""
     if n < min_samples or n == 0:
         return None, None, None, "not enough data"
     p = k / n
     low, high = wilson(k, n)
-    if (lo is None or p >= lo) and (hi is None or p <= hi):
+    if lo is None and hi is None:
+        verdict = "no_verdict"
+    elif (lo is None or p >= lo) and (hi is None or p <= hi):
         verdict = "ok"
+    elif provisional:
+        verdict = "borderline"
     elif lo is not None and high < lo:
         verdict = "OUT OF RANGE (low)"
     elif hi is not None and low > hi:
@@ -875,18 +1011,24 @@ def _resolution(path):
     return (_label(lang, LANGUAGES), _label(classify_file(path), FILE_TYPES))
 
 
-def _seal(node):
+def _seal(node, hex_re=None):
     """Last line of defence for the content contract: every string left in
-    a report is a vocabulary label, a date, a version or a hex id."""
+    a report is a vocabulary label, a date or a version. A hex id passes
+    only where one belongs: a short commit under `build_commits`, a
+    protocol version under `protocols`."""
     if isinstance(node, dict):
-        return {_seal_str(k): _seal(v) for k, v in node.items()}
+        return {_seal_str(k): _seal(v, _HEX_UNDER.get(k))
+                for k, v in node.items()}
     if isinstance(node, list):
-        return [_seal(v) for v in node]
+        return [_seal(v, hex_re) for v in node]
     if isinstance(node, str):
-        return _seal_str(node)
+        return _seal_str(node, hex_re)
     if node is None or isinstance(node, (bool, int, float)):
         return node
     return "other"
+
+
+_HEX_UNDER = {"build_commits": _COMMIT_RE, "protocols": _PROTOCOL_RE}
 
 
 _KEYS = frozenset((
@@ -898,18 +1040,18 @@ _KEYS = frozenset((
     "max", "verdict", "concentrates", "findings", "id", "values", "label",
     "likely_cause_id", "capture_check", "status", "replay", "available",
     "replayed", "requested", "excluded", "disabled", "versions",
-    "schema",
+    "schema", "capped", "stopped", "repo_gone", "unregistered_events",
     "build_version", "build_commits", "protocols",
     "identifier_n", "natural_language_n", "identifier_miss_rate",
-    "natural_language_miss_rate", "bm25_replayed", "bm25_returned",
+    "natural_language_miss_rate", "bm25_replayed", "bm25_added",
     "categories", "share", "rank", "rate", "evaluated", "under_use_episodes",
     "median_calls_without_search", "median_calls_with_search", "early_share",
     "named_file_rate", "unopened_rate", "prompt_named_file_share",
     "median_calls"))
 
 
-def _seal_str(s):
-    if s in _VOCAB or s in _KEYS or _HEX_RE.fullmatch(s) \
+def _seal_str(s, hex_re=None):
+    if s in _VOCAB or s in _KEYS or (hex_re and hex_re.fullmatch(s)) \
             or _VERSION_RE.fullmatch(s) \
             or re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return s
@@ -917,11 +1059,13 @@ def _seal_str(s):
 
 
 def build_report(events, ranges, replay=None, skipped=0, days=None,
-                 replay_off=False) -> dict:
+                 replay_off=False, known_repos=None) -> dict:
     """The content-free report (the `--json` object) from raw events.
     `replay` is a callable `(repo_id, query, use_bm25) -> list of candidate
-    dicts, or None when unavailable`. `skipped` is the unreadable line count
-    of usagelog.read_events."""
+    dicts, or None when unavailable` (see Replay). `skipped` is the
+    unreadable line count of usagelog.read_events. `known_repos` is the set
+    of repo ids in the registry: events of other repos are still used, and
+    counted so the report can say so."""
     clean, bad = _clean(events)
     if not isinstance(replay, Replay):
         replay = Replay(replay)
@@ -949,15 +1093,21 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
     ep_of = {id(s): ep for ep in episodes for s in ep["scored"]}
     resolved = [(s, ep_of[id(s)]["first_edit"]["path"]) for s in misses
                 if ep_of[id(s)]["first_edit"] is not None]
-    bm25_replayed = bm25_returned = 0
+    # Each query runs twice, without and with BM25: only a target that BM25
+    # adds counts, since today's index may return it either way.
+    bm25_replayed = bm25_added = 0
     for s, target in sorted(resolved, key=lambda x: x[0]["rec"]["_t"],
                             reverse=True):
-        if replay.excludes(s["rec"]["repo_id"], s["rec"]["query"]):
+        rid, query = s["rec"]["repo_id"], s["rec"]["query"]
+        if replay.excludes(rid, query):
             continue
-        res = replay(s["rec"]["repo_id"], s["rec"]["query"], True)
-        if res is not None:
+        plain = replay(rid, query, False, kind="bm25")
+        with_bm25 = None if plain is None \
+            else replay(rid, query, True, kind="bm25")
+        if with_bm25 is not None:
             bm25_replayed += 1
-            bm25_returned += target in _returned_paths(res)
+            bm25_added += target in _returned_paths(with_bm25) \
+                and target not in _returned_paths(plain)
 
     findings = []
     # where misses concentrate
@@ -987,16 +1137,17 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
                   "natural_language_n": len(natural)}
         if bm25_replayed >= BM25_REPLAY_MIN:
             values.update(bm25_replayed=bm25_replayed,
-                          bm25_returned=bm25_returned)
+                          bm25_added=bm25_added)
         findings.append({"id": "miss_by_style", "values": values,
                          "likely_cause_id":
                              "bm25" if a - b >= STYLE_GAP else None})
     if concentrates:
-        # the largest category that has a cause text of its own decides
+        # The largest category decides. `prod` and `test` say where the
+        # file lives, not why it was missed: they are passed over.
         cause = next(("scope" if c["label"] in ("doc", "generated")
-                      else "config" for c in concentrates
-                      if c["label"] in ("doc", "generated") + CONFIG_LANGS),
-                     "language")
+                      else "config" if c["label"] in CONFIG_LANGS
+                      else "language" for c in concentrates
+                      if c["label"] not in ("prod", "test")), None)
         findings.append({"id": "miss_concentration",
                          "values": {"n": len(resolved),
                                     "categories": concentrates},
@@ -1008,15 +1159,14 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
                                     "n": len(hits),
                                     "rank": TOP_IGNORED_RANK},
                          "likely_cause_id": "ranking"})
-    # under-use: not computable when a thrash episode could not be replayed
-    # episodes whose replay was excluded (`<abs>` pattern, none of the other
-    # patterns confirmed) leave the denominator and are counted
+    # Under-use is not computable when the daemon gave no answer for a
+    # thrash episode. Episodes that could not be checked for another reason
+    # (LEFT_OUT_REASONS) leave the denominator and are counted.
     computable = reasons["replay_unavailable"] == 0
     under = [ep for ep in judged_eps if ep["label"] == "under_use"]
-    under_excluded = sum(ep["label"] == "unclear"
-                         and ep["reason"] == "replay_excluded"
-                         for ep in judged_eps)
-    under_n = n_e - under_excluded
+    left_out = {r: sum(ep["label"] == "unclear" and ep["reason"] == r
+                       for ep in judged_eps) for r in LEFT_OUT_REASONS}
+    under_n = n_e - sum(left_out.values())
     if not computable:
         findings.append({"id": "under_use", "values": {"evaluated": False},
                          "likely_cause_id": None})
@@ -1032,7 +1182,9 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
             "id": "under_use",
             "values": {
                 "evaluated": True, "rate": _ratio(len(under), under_n),
-                "n": under_n, "excluded": under_excluded,
+                "n": under_n, "excluded": left_out["replay_excluded"],
+                "capped": left_out["replay_cap"],
+                "repo_gone": left_out["repo_gone"],
                 "under_use_episodes": len(under),
                 "median_calls_without_search": _median(
                     [ep["calls_to_first_edit"] for ep in judged_eps
@@ -1073,6 +1225,9 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
 
     # health check
     min_samples = _int(ranges.get("min_samples")) or 50
+    if min_samples < 1:
+        min_samples = 50
+    provisional = ranges.get("provisional") is not False
     range_of = _dict(ranges.get("measures"))
     counts_of = {"hit_rate": len(hits),
                  "top_result_hit_rate": sum(s["hit_rank"] == 1 for s in hits),
@@ -1082,7 +1237,7 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
         r = _dict(range_of.get(name))
         lo, hi = _bound(r.get("min")), _bound(r.get("max"))
         value, low, high, verdict = _verdict(counts_of[name], n_s, lo, hi,
-                                             min_samples)
+                                             min_samples, provisional)
         measures.append({
             "name": name, "value": value and round(value, 4), "n": n_s,
             "low": low and round(low, 4), "high": high and round(high, 4),
@@ -1093,7 +1248,11 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
                      "n": n_e, "low": None, "high": None, "min": None,
                      "max": None, "verdict": "no_verdict",
                      "concentrates": []})
-    judged = [m for m in measures[:3] if m["verdict"] != "not enough data"]
+    judged = [m for m in measures[:3]
+              if m["verdict"] not in ("not enough data", "no_verdict")]
+    unregistered = 0 if known_repos is None else sum(
+        bool(e["repo_id"]) and e["repo_id"] not in known_repos
+        for e in clean)
 
     # capture check, first match wins
     if not clean:
@@ -1120,8 +1279,9 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
             "search_unavailable_episodes": len(episodes) - n_e,
             "tool_events": len(tools),
             "skipped_lines": (_int(skipped) or 0) + bad,
+            "unregistered_events": unregistered,
             "labels": labels, "unclear_reasons": reasons},
-        "health": {"provisional": ranges.get("provisional") is not False,
+        "health": {"provisional": provisional,
                    "in_range": sum(m["verdict"] in ("ok", "borderline")
                                    for m in judged),
                    "judged": len(judged), "min_samples": min_samples,
@@ -1132,6 +1292,8 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
                    "replayed": replay.replayed,
                    "requested": replay.requested,
                    "excluded": replay.excluded,
+                   "capped": replay.capped,
+                   "stopped": replay.stopped,
                    "disabled": bool(replay_off)},
         "versions": {
             "schema": 2,
@@ -1140,7 +1302,7 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
             "build_commits": sorted({
                 b["commit"] for b in builds
                 if isinstance(b.get("commit"), str)
-                and _HEX_RE.fullmatch(b["commit"])}),
+                and _COMMIT_RE.fullmatch(b["commit"])}),
             "protocols": sorted({
                 e["protocol_version"] for e in clean
                 if e["type"] == "session_start"
@@ -1177,6 +1339,11 @@ def render_text(report) -> str:
             sessions=_num(counts["sessions"]),
             searches=_num(counts["searches"]),
             episodes=_num(counts["episodes"])))
+    if report["window"]["days"] is not None:
+        out.append(_T["window"].format(days=_num(report["window"]["days"])))
+    if counts["unregistered_events"]:
+        out.append(_T["unregistered"].format(
+            n=_num(counts["unregistered_events"])))
     out.append("")
     out.append(_T["health_prov" if health["provisional"] else "health"])
     if health["judged"]:
@@ -1187,7 +1354,9 @@ def render_text(report) -> str:
             n=_num(counts["scored_searches"]), need=health["min_samples"]))
     for m in health["measures"]:
         name = MEASURE_NAMES.get(m["name"], _T["other"])
-        if m["verdict"] == "no_verdict":
+        if m["verdict"] not in VERDICTS or m["verdict"] == "no_verdict" \
+                or (m["verdict"] != "not enough data"
+                    and m["min"] is None and m["max"] is None):
             out.append("  %-21s %4s   %s" % (name, _pct(m["value"]),
                                              _T["no_range"]))
             continue
@@ -1219,7 +1388,7 @@ def render_text(report) -> str:
                 b=_pct(v["natural_language_miss_rate"]),
                 nb=v["natural_language_n"]))
             if "bm25_replayed" in v:
-                body.append(_T["bm25"].format(k=v["bm25_returned"],
+                body.append(_T["bm25"].format(k=v["bm25_added"],
                                               n=v["bm25_replayed"]))
         elif f["id"] == "miss_concentration":
             body.append(_T["concentrate"].format(cats=", ".join(
@@ -1240,8 +1409,11 @@ def render_text(report) -> str:
             if v["early_share"] is not None:
                 body.append(_T["under_early"].format(v=_pct(v["early_share"])))
             body.append(_T["under_bound"])
-            if v["excluded"]:
-                body.append(_T["under_excluded"].format(n=_num(v["excluded"])))
+            for key, template in (("excluded", "under_excluded"),
+                                  ("capped", "under_cap"),
+                                  ("repo_gone", "under_gone")):
+                if v[key]:
+                    body.append(_T[template].format(n=_num(v[key])))
         elif f["id"] == "over_use":
             body.append(_T["over"].format(
                 v=_pct(v["rate"]), a=_pct(v["named_file_rate"]),
@@ -1281,7 +1453,11 @@ def render_text(report) -> str:
                                    m=replay["requested"])
         if replay["excluded"]:
             line += _T["replay_excluded"].format(k=_num(replay["excluded"]))
+        if replay["capped"]:
+            line += _T["replay_capped"].format(k=_num(replay["capped"]))
         out.append(line)
+        if replay["stopped"] in REPLAY_STOPS:
+            out.append(_T["replay_" + replay["stopped"]])
     if counts["labels"].get("unclear"):
         out.append(_T["unclear"].format(n=_num(counts["labels"]["unclear"])))
     ver = report["versions"]
@@ -1298,6 +1474,18 @@ def _q(s):
     return json.dumps(s if isinstance(s, str) else "", ensure_ascii=True)
 
 
+def _bare(s, limit):
+    """A short log-derived token, unquoted: cut to `limit` characters, then
+    escaped like _q, so it cannot hold a control character, a line break or
+    anything outside ASCII."""
+    return _q(s[:limit] if isinstance(s, str) else "")[1:-1]
+
+
+def _known(value, vocabulary):
+    return value if isinstance(value, str) and value in vocabulary \
+        else "unknown"
+
+
 def _clock(e):
     return e["ts"][11:19]
 
@@ -1305,7 +1493,8 @@ def _clock(e):
 def render_episodes(episodes, limit=20, repo_paths=None) -> str:
     """Failed and unclear episodes in full local detail, most recent first.
     `repo_paths` maps family_id to the repo's main path (from the registry).
-    The first and the last line say the output is for this machine only."""
+    The first and the last line say the output is for this machine only.
+    Every string that comes from the log goes through _q, _bare or _known."""
     repo_paths = repo_paths or {}
     shown = sorted((ep for ep in episodes if ep["label"] in REVIEW_LABELS),
                    key=lambda ep: ep["start"], reverse=True)
@@ -1317,11 +1506,12 @@ def render_episodes(episodes, limit=20, repo_paths=None) -> str:
     for n, ep in enumerate(shown, 1):
         why = ep["reason"] if ep["reason"] else ep["label"]
         title = ep["label"] + (" (%s)" % ep["reason"] if ep["reason"] else "")
+        where = repo_paths.get(ep["family_id"])
         out.append("")
         out.append("episode %d of %d: %s   %s %s UTC   repo: %s   session %s"
                    % (n, total, title, ep["ts"][:10], ep["ts"][11:16],
-                      repo_paths.get(ep["family_id"], "(not in registry)"),
-                      ep["session_id"][:8]))
+                      "(not in registry)" if where is None else _q(where),
+                      _bare(ep["session_id"], 8)))
         named = ep["named_file"]
         out.append("  prompt: named_file=%s" % (
             "unknown" if named is None else str(named).lower()))
@@ -1339,7 +1529,7 @@ def render_episodes(episodes, limit=20, repo_paths=None) -> str:
 
 
 def _actor(name):
-    return "main" if name == "main" else "agent:" + name[:4]
+    return "main" if name == "main" else "agent:" + _bare(name, 4)
 
 
 def _tool_line(e):
@@ -1347,7 +1537,7 @@ def _tool_line(e):
     if e["bash"] is not None:
         detail.append(e["bash"]["kind"])
         for s in e["bash"]["segments"]:
-            part = "[" + s["cmd"]
+            part = "[" + _bare(s["cmd"], 40)
             if s["pattern"] is not None:
                 part += " " + _q(s["pattern"])
             detail.append(" ".join([part] + [_q(p) for p in s["paths"]]) + "]")
@@ -1366,14 +1556,15 @@ def _tool_line(e):
     if not e["ok"]:
         detail.append("FAILED")
     return "  %s  %-10s %-6s %s" % (_clock(e), _actor(e["actor"]),
-                                    e["tool"][:12], "  ".join(detail))
+                                    _bare(e["tool"], 12), "  ".join(detail))
 
 
 def _search_lines(s):
     rec = s["rec"]
     head = "  %s  %-10s search %s  bm25=%s n=%s  status=%s" % (
         _clock(rec), _actor(s["actor"]), _q(rec["query"]),
-        "on" if rec["use_bm25"] else "off", rec["n_results"], rec["status"])
+        "on" if rec["use_bm25"] else "off", rec["n_results"],
+        _known(rec["status"], SEARCH_STATUS))
     if "outcome" in s:
         head += "  outcome=%s" % s["outcome"]
         if s["hit_rank"] is not None:
@@ -1384,7 +1575,7 @@ def _search_lines(s):
             continue
         lines.append("               %d  %s:%s-%s [%s]  dist=%s   returned" % (
             c["rank"], _q(c["path"]), c["start_line"], c["end_line"],
-            c["file_type"],
+            _known(c["file_type"], FILE_TYPES),
             "n/a" if c["sem_dist"] is None else "%.2f" % c["sem_dist"]))
     rest = sum(not c["returned"] for c in rec["candidates"])
     if rest:
@@ -1394,47 +1585,95 @@ def _search_lines(s):
 
 
 # ---- the command -------------------------------------------------------------------
-def _daemon_replay():
+def _registry_repos():
+    """({repo_id: path}, {repo_id: family_id}, {family_id: [paths, the main
+    path first]}, {family_id: main path}) from the registry."""
+    from engine import registry
+    where, family, paths_of, main = {}, {}, {}, {}
+    for fam_id, fam in _dict(_dict(registry.load()).get("repos")).items():
+        fam = _dict(fam)
+        if isinstance(fam.get("main_path"), str):
+            main[fam_id] = fam["main_path"]
+        for rid, wt in _dict(fam.get("worktrees")).items():
+            if isinstance(_dict(wt).get("path"), str):
+                where[rid] = wt["path"]
+                family[rid] = fam_id
+                paths_of.setdefault(fam_id, []).append(wt["path"])
+        paths_of.get(fam_id, []).sort(key=lambda p: p != main.get(fam_id))
+    return where, family, paths_of, main
+
+
+def _daemon_replay(family_of=None, sleep=time.sleep, clock=time.monotonic):
     """The replay callable backed by the running daemon, or None when no
-    daemon answers. Never starts one."""
-    from engine import client, registry
+    daemon answers. Never starts one. `family_of` maps the repo ids of the
+    log to their family ids, so a query of a worktree that is gone can run
+    on another live worktree of its family (stored paths are relative)."""
+    from engine import client
     try:
         if not client.request({"cmd": "ping"}, timeout=3.0).get("ok"):
             return None
     except client.DaemonUnavailable:
         return None
-    where = {}
-    for fam in _dict(_dict(registry.load()).get("repos")).values():
-        for rid, wt in _dict(_dict(fam).get("worktrees")).items():
-            if isinstance(_dict(wt).get("path"), str):
-                where[rid] = wt["path"]
+    where, family, paths_of, _main = _registry_repos()
+    family_of = dict(family_of or {})
+    state = {"waited": False}
 
-    def replay(repo_id, query, use_bm25):
-        path = where.get(repo_id)
-        if path is None or not Path(path).exists():
-            return None
+    def ask(path, query, use_bm25):
+        """The daemon's answer as a dict, or TIMEOUT, or None."""
+        start = clock()
         try:
             resp = client.request(
                 {"cmd": "replay", "repo": path, "query": query,
                  "n_results": 5, "all_files": False, "use_bm25": use_bm25},
                 timeout=REPLAY_TIMEOUT_S)
         except client.DaemonUnavailable:
+            return TIMEOUT if clock() - start >= REPLAY_TIMEOUT_S - 1 \
+                else None
+        return resp if isinstance(resp, dict) else None
+
+    def replay(repo_id, query, use_bm25):
+        own = where.get(repo_id)
+        fam = family.get(repo_id) or family_of.get(repo_id)
+        tried = ([own] if own else []) + [
+            p for p in paths_of.get(fam, []) if p != own]
+        for path in tried:
+            if not Path(path).exists():
+                continue
+            resp = ask(path, query, use_bm25)
+            if isinstance(resp, dict) and resp.get("status") == "warming" \
+                    and not state["waited"]:
+                # one bounded wait per run, then the report says "run again"
+                state["waited"] = True
+                end = clock() + REPLAY_WARM_WAIT_S
+                while clock() < end and isinstance(resp, dict) \
+                        and resp.get("status") == "warming":
+                    sleep(REPLAY_WARM_POLL_S)
+                    resp = ask(path, query, use_bm25)
+            if not isinstance(resp, dict):
+                return resp               # None or TIMEOUT
+            if resp.get("ok") is True:
+                return resp.get("candidates")
+            if resp.get("status") == "warming":
+                return WARMING
+            if resp.get("error") == "not enabled" \
+                    or resp.get("status") == "empty":
+                continue                  # try another worktree of the family
             return None
-        if resp.get("ok") is not True:
-            return None
-        return resp.get("candidates")
+        return REPO_GONE
     return replay
 
 
-def run(args) -> int:
-    """Body of `code-search insights`. The caller wraps it: any exception
-    becomes one fixed sentence, because a traceback could quote the log."""
+def _run(args) -> int:
     from engine import registry, repoident, usagelog
     if args.episodes and args.json:
         # the episode view has content: it stays a terminal view
         print("insights --episodes has no --json", file=sys.stderr)
         return 2
-    events, skipped = usagelog.read_events(args.days)
+    try:
+        events, skipped = usagelog.read_events(args.days)
+    except usagelog.LogUnreadable:
+        print(LOG_UNREADABLE, file=sys.stderr)
+        return 1
     if args.repo:
         root = repoident.repo_root(Path.cwd())
         if root is None:
@@ -1442,17 +1681,34 @@ def run(args) -> int:
             return 1
         family = registry.resolve(root).family_id
         events = [e for e in events if e.get("family_id") == family]
-    replay = None if args.no_replay else _daemon_replay()
+    replay = None
+    if not args.no_replay:
+        replay = _daemon_replay({
+            e["repo_id"]: e["family_id"] for e in events
+            if isinstance(e.get("repo_id"), str)
+            and isinstance(e.get("family_id"), str)})
+    where, _family, _paths_of, main = _registry_repos()
     if args.episodes:
         tasks = join_searches(build_tasks(events), events)
         episodes = build_episodes(tasks, replay)
-        repo_paths = {}
-        for fam_id, fam in _dict(_dict(registry.load()).get("repos")).items():
-            if isinstance(_dict(fam).get("main_path"), str):
-                repo_paths[fam_id] = fam["main_path"]
-        print(render_episodes(episodes, args.limit, repo_paths))
+        print(render_episodes(episodes, args.limit, main))
         return 0
     report = build_report(events, load_ranges(), replay, skipped=skipped,
-                          days=args.days, replay_off=args.no_replay)
+                          days=args.days, replay_off=args.no_replay,
+                          known_repos=set(where))
     print(render_json(report) if args.json else render_text(report))
     return 0
+
+
+def run(args) -> int:
+    """Body of `code-search insights`. Any exception becomes one fixed
+    sentence, because a traceback could quote the log."""
+    try:
+        rc = _run(args)
+    except Exception:
+        print(INTERNAL_ERROR, file=sys.stderr)
+        rc = 1
+    if rc and getattr(args, "episodes", False):
+        # the episode view names this rule on every run, failed ones too
+        print(LOCAL_ONLY, file=sys.stderr)
+    return rc
