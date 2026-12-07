@@ -25,17 +25,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Python 3.9 stands in for an old system python3: the CLI and the hooks
-      # run under whatever python3 is on PATH. macOS ships its own 3.9 as
-      # /usr/bin/python3, so only Linux needs one installed. It is not put on
-      # PATH here.
-      - uses: actions/setup-python@v7
-        id: py39
-        if: runner.os == 'Linux'
-        with:
-          python-version: "3.9"
-          update-environment: false
-
       - uses: actions/setup-python@v7
         id: python
         with:
@@ -51,11 +40,20 @@ jobs:
       - name: Hook contract tests
         run: bash tests/engine/test_hooks.sh
 
+      # Python 3.9 stands in for an old system python3: the CLI and the hooks
+      # run under whatever python3 is on PATH. macOS ships its own 3.9 as
+      # /usr/bin/python3. The ubuntu image has none (and setup-python offers
+      # none for it), so uv fetches a standalone build there.
       - name: Stdlib side under Python 3.9
-        env:
-          PY39: ${{ steps.py39.outputs.python-path || '/usr/bin/python3' }}
         run: |
           set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -m pip install -q --target "$RUNNER_TEMP/uv" uv
+            "$RUNNER_TEMP/uv/bin/uv" python install 3.9
+            PY39="$("$RUNNER_TEMP/uv/bin/uv" python find 3.9)"
+          else
+            PY39=/usr/bin/python3
+          fi
           mkdir -p "$RUNNER_TEMP/py39/bin"
           ln -sf "$PY39" "$RUNNER_TEMP/py39/bin/python3"
           export PATH="$RUNNER_TEMP/py39/bin:$PATH"

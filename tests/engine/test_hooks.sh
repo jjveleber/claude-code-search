@@ -26,7 +26,7 @@ registry.enable(Path('$REPO'))
 "
 ERR=$(echo "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
       | "$ROOT/hooks/session_start.sh" 2>&1 >/dev/null) || fail "hook non-zero"
-echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning"
+echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning, got: $ERR"
 
 # Test 3: registered repo, venv.ok faked -> emits additionalContext JSON
 # (venv_ok() also requires the venv interpreter to exist, so fake that too)
