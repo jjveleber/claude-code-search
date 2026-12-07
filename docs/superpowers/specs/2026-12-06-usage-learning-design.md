@@ -1099,22 +1099,29 @@ Constants in `engine/tune.py`: `MIN_QUERIES = 50`, `MIN_SESSIONS = 10`,
 ### 5.5 CLI and what `--apply` writes
 
 ```
-code-search tune [--apply] [--days N]
+code-search tune [--apply | --reset] [--days N]
 ```
 
 Runs for the family of the current directory. It needs the daemon and a warm model, and
-waits for warm-up like `search` does. Without `--apply` it changes nothing: no registry
-write, no index write, no usage-log write. Same error path as `insights` (4.1).
+waits for warm-up like `search` does (up to 300 s), but it never starts a daemon: with
+enough data and no daemon it prints one fixed sentence and exits 1. Without `--apply` it
+changes nothing: no registry write, no index write, no usage-log write, and no file is
+created. Same error path as `insights` (4.1). `--days` is 1 to 3650, default 90.
+
+Replay is bounded (amended in step 11): each request has a 120 s timeout, all requests of
+one run share a 600 s deadline, and the first request that gets no answer ends the run with
+a fixed sentence. Nothing is proposed or applied from a partial run.
 
 ```
 code-search tune: 84 queries from 19 sessions (6 dropped: target no longer exists; 2 excluded: query holds <abs>)
 note: this benchmark is built from past results and favours the current settings
+note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move every row
 
-  setting                    MRR    hit@5   top1
-  bm25 off (current)         0.52   0.71    0.40
-  bm25 on, weight 0.5        0.55   0.74    0.42
-  bm25 on, weight 1.0        0.61   0.79    0.49   <- winner (+0.09 MRR, 95% CI +0.03 to +0.15)
-  bm25 on, weight 2.0        0.58   0.77    0.46
+  setting                        MRR    hit@5   top1
+  bm25 off (current)             0.52   0.71    0.40
+  bm25 on, weight 0.5            0.55   0.74    0.42
+  bm25 on, weight 1.0            0.61   0.79    0.49   <- winner (+0.09 MRR, 95% CI +0.03 to +0.15)
+  bm25 on, weight 2.0            0.58   0.77    0.46
   result count: not evaluated
   chunk merging, chunk size: not tunable by replay in this release
 
@@ -1155,8 +1162,15 @@ existing registry lock:
 (`applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved in the registry`). If
 BM25 was turned on, it queues a reindex so the corpus file is built (the existing bootstrap
 path fills it from the index without re-embedding). With no winner it prints
-`no change: current settings stay` and writes nothing. To undo: put the `previous` values
-back by editing `registry.json`. No `--reset` flag in this release.
+`no change: current settings stay` and writes nothing.
+
+`--reset` (added in step 11, by the plan owner's ruling) undoes tuning: it puts
+`previous.bm25` back, removes `search` (so the weight is the default 1.0 again), and prints
+the old and the new values. It reads no log and needs no daemon. With no `search` entry it
+prints `nothing to reset` and writes nothing. So that `--reset` always leads back to the
+state before tuning, an `--apply` on top of an earlier `--apply` keeps the earlier
+`previous` instead of overwriting it. A `previous` of the wrong type is never put back:
+`--reset` then leaves `bm25` as it is and says the saved values were unreadable.
 
 Engine changes that make the stored settings take effect (all in step 11):
 
