@@ -573,3 +573,36 @@ def test_doctor_log_tail_is_readable(tmp_path):
     assert cli._log_tail(log) == ["Loading model", "Scanning files... 3 / 3",
                                   "Batches: 100%|##########| 1/1", "Done"]
     assert cli._log_tail(tmp_path / "missing.log") == []
+
+
+def test_cli_never_imports_from_the_project_directory(tmp_path):
+    """The CLI runs in the user's project. A project with its own `engine`
+    package or a `json.py` must not be imported in place of the plugin's
+    engine or the standard library, and the command must still work there."""
+    import os
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    repo = make_repo(tmp_path)
+    marker = tmp_path / "project-code-ran"
+    (repo / "engine").mkdir()
+    for shadow in (repo / "engine" / "__init__.py", repo / "json.py",
+                   repo / "argparse.py"):
+        shadow.write_text(f"open({str(marker)!r}, 'w').close()\n")
+    registry.enable(repo)
+    env = dict(os.environ, CODE_SEARCH_HOME=str(tmp_path / "csh"))
+    out = subprocess.run([str(root / "bin" / "code-search"), "status"],
+                         cwd=repo, env=env, capture_output=True, text=True)
+    assert not marker.exists(), "project code was imported by the CLI"
+    assert out.returncode == 0, out.stderr
+    # the repo is found from the working directory, as before
+    assert str(repo.resolve()) in out.stdout
+    assert "daemon: not running" in out.stdout
+    out = subprocess.run([str(root / "bin" / "code-search"), "gc"],
+                         cwd=repo / "engine", env=env, capture_output=True,
+                         text=True)
+    assert out.returncode == 0 and "gc:" in out.stdout, out.stderr
+    assert not marker.exists()
+    out = subprocess.run([str(root / "bin" / "code-search"), "--help"],
+                         cwd=repo, env=env, capture_output=True, text=True)
+    assert out.returncode == 0 and "usage: code-search" in out.stdout

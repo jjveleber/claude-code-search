@@ -17,6 +17,7 @@ import os
 import re
 import signal
 import sys
+import time
 
 from engine import paths, usagelog
 
@@ -30,11 +31,40 @@ TOOLS = ("Bash", "Read", "Grep", "Glob", "Edit", "Write", "MultiEdit",
 GREPS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
 READERS = {"cat", "head", "tail", "less", "wc", "ls", "tree", "awk", "sed"}
 FINDERS = {"find", "fd"}
+# Flags whose value is the next word, so that value is never taken for the
+# pattern or a path. The first set is the design's list; the rest extend it
+# per command, because the same letter differs between tools (-r, -E, -d).
 GREP_VALUE_FLAGS = {"-A", "-B", "-C", "-m", "-g", "-t", "-f", "--glob",
                     "--type", "--include", "--exclude", "--exclude-dir",
-                    "--max-count"}
+                    "--max-count", "--context", "--after-context",
+                    "--before-context", "--file"}
+GNU_GREP_VALUE_FLAGS = {"-d", "-D", "--binary-files", "--label",
+                        "--directories", "--devices", "--max-depth",
+                        "--threads"}
+RG_VALUE_FLAGS = {"-j", "-E", "-M", "-d", "-T", "-r", "--type-not", "--iglob",
+                  "--sort", "--sortr", "--replace", "--max-depth",
+                  "--max-columns", "--threads", "--encoding",
+                  "--max-filesize", "--type-add", "--pre", "--pre-glob",
+                  "--engine", "--color", "--colors", "--ignore-file",
+                  "--context-separator"}
+AG_VALUE_FLAGS = {"-G", "--ignore", "--ignore-dir", "--depth"}
+FD_VALUE_FLAGS = {"-e", "--extension", "-t", "--type", "-d", "--max-depth",
+                  "--min-depth", "--exact-depth", "-E", "--exclude", "-c",
+                  "--color", "-j", "--threads", "-S", "--size", "-o",
+                  "--owner", "--changed-within", "--changed-before",
+                  "--newer", "--older", "--base-directory", "--search-path",
+                  "--max-results", "--format", "--path-separator",
+                  "--ignore-file"}
+FD_COMMAND_FLAGS = {"-x", "--exec", "-X", "--exec-batch"}   # rest is a command
+FIND_VALUE_FLAGS = {"-type", "-maxdepth", "-mindepth", "-size", "-mtime",
+                    "-mmin", "-ctime", "-atime", "-perm", "-user", "-group",
+                    "-newer", "-path", "-ipath", "-regex", "-iregex",
+                    "-printf", "-fprint"}
+FIND_COMMAND_FLAGS = {"-exec", "-execdir", "-ok", "-okdir"}
+OUTPUT_MODES = ("content", "files_with_matches", "count")
 
 HARD_TIMEOUT_S = 5             # async hooks have no enforced timeout
+STATE_LOCK_WAIT_S = 0.1        # the session hooks are synchronous: never hang
 PATTERN_MAX = 1000
 PROMPT_SCAN_CHARS = 20000
 BASENAME_CHECKS = 5
@@ -42,16 +72,23 @@ SCAN_MAX_BYTES = 2 * 1024 * 1024
 ERROR_LOG_MAX_BYTES = 1024 * 1024
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+# ids and enum-like names copied from stdin: nothing free-form gets through
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:\[\]-]{1,128}")
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _PROMPT_TOKEN_RE = re.compile(r"[A-Za-z0-9_@~./\\-]+")
 _PUNCT = "();<>|&\n"           # shlex punctuation_chars=True, plus newline
-_OPERATORS = ("&&", "||", ";", "|", "&")
+# one run of punctuation, such as ");" or "&&\n", holds several operators
+_PUNCT_SPLIT_RE = re.compile(r"\n|&&|\|\||\|&|&>+|[<>]+&?|;|\||&|\(|\)")
+_BOUNDARIES = ("\n", "&&", "||", ";", "|", "|&", "&")
+_PIPES = ("|", "|&")
 
 
 # ---- small helpers ---------------------------------------------------------
-def _str(value, limit=200):
-    """A string copied from stdin, or None."""
-    return value if isinstance(value, str) and len(value) <= limit else None
+def _str(value):
+    """An id or name copied from stdin, or None when it is not shaped like
+    one (free text must never get into the log through these fields)."""
+    return value if isinstance(value, str) and _TOKEN_RE.fullmatch(value) \
+        else None
 
 
 def _int(value):
@@ -89,6 +126,9 @@ def clean_pattern(s, root):
     if s.startswith(("/", "~")):
         rel = _under(os.path.expanduser(s), root)
         return rel[:PATTERN_MAX] if rel is not None else "<abs>"
+    norm = os.path.normpath(s)
+    if norm == ".." or norm.startswith("../"):
+        return "<abs>"             # a relative path that leaves the repo
     return s[:PATTERN_MAX]
 
 
@@ -148,20 +188,15 @@ def named_file(prompt, cwd, root):
                 if p.startswith(root + os.sep) and os.path.isfile(p):
                     return True
         elif os.path.splitext(tok)[1].lower() in LANG_MAP \
-                and tok not in basenames:
-            basenames.append(tok)
+                and tok.lower() not in basenames:
+            basenames.append(tok.lower())
     basenames = basenames[:BASENAME_CHECKS]
     if not basenames:
         return False
-    import subprocess
-    try:
-        r = subprocess.run(["git", "-C", root, "ls-files"],
-                           capture_output=True, text=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
+    listing = usagelog.git_out(root, "ls-files")
+    if listing is None:
         return False
-    if r.returncode != 0:
-        return False
-    tracked = {line.rsplit("/", 1)[-1] for line in r.stdout.splitlines()}
+    tracked = {line.rsplit("/", 1)[-1].lower() for line in listing.splitlines()}
     return any(b in tracked for b in basenames)
 
 
@@ -257,15 +292,47 @@ def _pattern(tok, root):
     return clean_pattern(tok, root)
 
 
+def _flag_args(rest, value_flags, pattern_flags=()):
+    """Split the words after a command into (pattern given by a flag,
+    positional words). The value of a value flag is dropped. In a cluster of
+    short flags ("-rnA") only the last letter can take the next word."""
+    flag_pattern = None
+    positional = []
+    take = None
+    only_args = False
+    for tok in rest:
+        if take is not None:
+            if take == "pattern":
+                flag_pattern = tok
+            take = None
+        elif only_args or not tok.startswith("-"):
+            positional.append(tok)
+        elif tok == "--":
+            only_args = True
+        elif tok.startswith("--"):
+            name, eq, value = tok.partition("=")
+            if name in pattern_flags:
+                if eq:
+                    flag_pattern = value
+                else:
+                    take = "pattern"
+            elif not eq and name in value_flags:
+                take = "skip"
+        elif tok in pattern_flags:           # find: "-name" is one flag
+            take = "pattern"
+        elif tok in value_flags:
+            take = "skip"
+        else:
+            last = "-" + tok[-1]
+            if last in pattern_flags:
+                take = "pattern"
+            elif last in value_flags:
+                take = "skip"
+    return flag_pattern, positional
+
+
 def _segment(words, piped, cwd, root):
     """Classify one command segment. Returns the stored dict or None."""
-    # stop rule: nothing at or after a redirect or parenthesis is looked at
-    for i, w in enumerate(words):
-        if w and all(c in _PUNCT for c in w):
-            words = words[:i]
-            if words and words[-1].isdigit():
-                words = words[:-1]       # the fd number of "2>file"
-            break
     while words and _ASSIGNMENT_RE.match(words[0]):
         words = words[1:]
     if not words:
@@ -285,7 +352,8 @@ def _segment(words, piped, cwd, root):
                 terms.append(tok)
         pattern = None
         if terms and not any("$" in t for t in terms):
-            pattern = clean_pattern(" ".join(terms), root)
+            # the same rule the daemon applies to the query it logs
+            pattern = usagelog.scrub_query(" ".join(terms))[:PATTERN_MAX]
         return {"type": "search", "cmd": "code-search search",
                 "pattern": pattern, "paths": []}
     if piped:
@@ -296,44 +364,47 @@ def _segment(words, piped, cwd, root):
     rest = words[2:] if two else words[1:]
 
     if cmd == "git grep" or (not two and w1 in GREPS):
-        e_pattern = None
-        nonflags = []
-        take = None
-        for tok in rest:
-            if take == "e":
-                e_pattern = tok
-                take = None
-            elif take == "skip":
-                take = None
-            elif tok == "-e":
-                take = "e"
-            elif tok in GREP_VALUE_FLAGS:
-                take = "skip"
-            elif not tok.startswith("-"):
-                nonflags.append(tok)
-        if e_pattern is not None:
-            pattern, cands = e_pattern, nonflags
+        if w1 == "rg":
+            value_flags = GREP_VALUE_FLAGS | RG_VALUE_FLAGS
+        elif w1 in ("ag", "ack"):
+            value_flags = GREP_VALUE_FLAGS | AG_VALUE_FLAGS
         else:
-            pattern, cands = (nonflags[0] if nonflags else None), nonflags[1:]
+            value_flags = GREP_VALUE_FLAGS | GNU_GREP_VALUE_FLAGS
+        pattern, cands = _flag_args(rest, value_flags, ("-e", "--regexp"))
+        if pattern is None and cands:
+            pattern, cands = cands[0], cands[1:]
         found = [_repo_path(t, cwd, root) for t in cands]
         return {"type": "grep", "cmd": cmd, "pattern": _pattern(pattern, root),
                 "paths": [p for p in found if p is not None]}
 
     if cmd == "git ls-files" or (not two and w1 in FINDERS):
         pattern = None
+        if w1 == "find":
+            for i, tok in enumerate(rest):
+                if tok in FIND_COMMAND_FLAGS:
+                    rest = rest[:i]          # the rest is another command
+                    break
+            pattern, cands = _flag_args(rest, FIND_VALUE_FLAGS,
+                                        ("-name", "-iname"))
+        elif w1 == "fd":
+            for i, tok in enumerate(rest):
+                if tok in FD_COMMAND_FLAGS:
+                    rest = rest[:i]
+                    break
+            _, cands = _flag_args(rest, FD_VALUE_FLAGS)
+        else:
+            _, cands = _flag_args(rest, ())
         found = []
-        take = False
-        for tok in rest:
-            if take:
-                pattern = tok
-                take = False
-            elif w1 == "find" and tok in ("-name", "-iname"):
-                take = True
-            elif not tok.startswith("-"):
-                p = _repo_path(tok, cwd, root)
-                if p is not None:
-                    found.append(p)
-                elif w1 == "fd" and pattern is None:
+        first_other = True
+        for tok in cands:
+            p = _repo_path(tok, cwd, root)
+            if p is not None:
+                found.append(p)
+            elif first_other:
+                first_other = False
+                # fd: the first word that is not an in-repo path is the
+                # pattern, unless it looks like a path (out of the repo)
+                if w1 == "fd" and "/" not in tok and not tok.startswith("~"):
                     pattern = tok
         return {"type": "find", "cmd": cmd, "pattern": _pattern(pattern, root),
                 "paths": found}
@@ -349,13 +420,69 @@ def _segment(words, piped, cwd, root):
     return None
 
 
+def _strip_comments(command):
+    """The command without what the shell drops before it runs anything:
+    "#" comments (up to, not including, the newline), the file descriptor
+    number in front of a redirect ("2>"), and backslash-newline.
+
+    Done here, with the shell's quoting rules, and not left to shlex: its own
+    comment handling swallows the newline, so the next line would join this
+    one, and an apostrophe inside a comment would open a quote."""
+    out = []
+    quote = None
+    word_start = True
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            out.append(c)
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            if command[i + 1] != "\n":
+                out.append(command[i:i + 2])
+                word_start = False
+            i += 2
+        elif quote == '"':
+            if c == '"':
+                quote = None
+            out.append(c)
+            i += 1
+        elif c in "'\"":
+            quote = c
+            word_start = False
+            out.append(c)
+            i += 1
+        elif c == "#" and word_start:
+            j = command.find("\n", i)
+            i = n if j < 0 else j
+        elif c.isdigit() and word_start:
+            j = i
+            while j < n and command[j].isdigit():
+                j += 1
+            if j < n and command[j] in "<>":
+                i = j                      # "2>file": drop the 2
+            else:
+                out.append(command[i:j])
+                word_start = False
+                i = j
+        else:
+            out.append(c)
+            word_start = c in " \t\r" or c in _PUNCT
+            i += 1
+    return "".join(out)
+
+
 def bash_segments(command, cwd, root):
     """(kind, segments) for a Bash command. The command itself is never
     stored: only what the segment rules of the design keep."""
     if not isinstance(command, str):
         return "other", []
-    if "$(" in command or "`" in command or "<<" in command:
-        # command substitution or heredoc: no segment text is trusted
+    if any(mark in command for mark in ("$(", "`", "<<", "$'", '$"')):
+        # command substitution, heredoc, ANSI-C or locale string: the
+        # tokenizer below does not read these the way bash does, so no
+        # segment text is trusted
         words = command.split()
         if any(a == "code-search" and b == "search"
                for a, b in zip(words, words[1:])):
@@ -367,24 +494,31 @@ def bash_segments(command, cwd, root):
         # A newline ends a command like ";" does, so it is tokenized as
         # punctuation, not as whitespace: the next line never becomes
         # arguments of this one.
-        lex = shlex.shlex(command.replace("\\\n", " "), posix=True,
+        lex = shlex.shlex(_strip_comments(command), posix=True,
                           punctuation_chars=_PUNCT)
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
+        lex.commenters = ""            # comments are already gone, see above
         tokens = list(lex)
     except ValueError:
         return "other", []
     segments = []
     words = []
     piped = False
-    for tok in tokens + [";"]:
-        if tok in _OPERATORS or ("\n" in tok and all(c in _PUNCT for c in tok)):
-            seg = _segment(words, piped, cwd, root)
-            if seg is not None:
-                segments.append(seg)
-            words = []
-            piped = tok.replace("\n", "") == "|"
-        else:
+    stopped = False    # stop rule: nothing at or after a redirect or parenthesis
+    for tok in tokens + ["\n"]:
+        if tok and all(c in _PUNCT for c in tok):
+            for op in _PUNCT_SPLIT_RE.findall(tok):
+                if op not in _BOUNDARIES:
+                    stopped = True
+                    continue
+                seg = _segment(words, piped, cwd, root)
+                if seg is not None:
+                    segments.append(seg)
+                words = []
+                stopped = False
+                piped = op in _PIPES
+        elif not stopped:
             words.append(tok)
     if any(s["type"] == "search" for s in segments):
         return "search", segments
@@ -400,9 +534,20 @@ def _state_path(claude_pid):
 
 @contextlib.contextmanager
 def _state_lock():
+    """Exclusive lock for a read-modify-write of a state file. Waits at most
+    STATE_LOCK_WAIT_S, then raises TimeoutError: the callers are the
+    synchronous session hooks, which must go on without capture."""
     fd = os.open(paths.sessions_dir() / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + STATE_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("session state lock is busy")
+                time.sleep(0.01)
         yield
     finally:
         os.close(fd)
@@ -442,6 +587,16 @@ def _remove_dead_states():
             pass
 
 
+def _family_enabled(family_id):
+    """The registry check without git and without importing the registry
+    module: this runs on every tool call."""
+    try:
+        reg = json.loads(paths.registry_path().read_text())
+        return family_id in reg["repos"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _resolve_repo(cwd):
     """(root, repo_id, family_id) when cwd is in an enabled repo, else None."""
     from pathlib import Path
@@ -467,9 +622,12 @@ def session_started(payload, claude_pid, protocol_text):
     try:
         if not usagelog.capture_enabled():
             return
+        os.environ["GIT_OPTIONAL_LOCKS"] = "0"     # for every git call below
         ts = usagelog.now_ts()
-        session_id = _str(payload.get("session_id"))
-        if not session_id:
+        session_id = payload.get("session_id")
+        # an id that is not shaped like one: the session is not captured
+        if not isinstance(session_id, str) \
+                or not _SESSION_ID_RE.fullmatch(session_id):
             return
         cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") \
             or os.getcwd()
@@ -488,8 +646,8 @@ def session_started(payload, claude_pid, protocol_text):
                 "repo_id": repo_id, "family_id": family_id}
             _write_state(claude_pid, state)
         env_file = os.environ.get("CLAUDE_ENV_FILE")
-        # the env file is run as shell code: only a validated id goes in
-        if env_file and _SESSION_ID_RE.fullmatch(session_id):
+        # the env file is run as shell code: session_id was validated above
+        if env_file:
             with open(env_file, "a") as f:
                 f.write("export CODE_SEARCH_SESSION_ID=%s\n" % session_id)
         event = _base("session_start", ts, session_id, repo_id, family_id)
@@ -499,7 +657,7 @@ def session_started(payload, claude_pid, protocol_text):
         event["protocol_version"] = hashlib.sha256(
             protocol_text.encode("utf-8")).hexdigest()[:8]
         event["build"] = usagelog.build_info()
-        usagelog.append(event)
+        usagelog.append(event, block=False)    # bounded: this hook is sync
     except Exception as e:
         _log_error(e)
 
@@ -521,12 +679,12 @@ def session_ended(payload, claude_pid):
                     _state_path(claude_pid).unlink()
             elif entry is not None:
                 _write_state(claude_pid, state)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not usagelog.capture_enabled():
             return
         event = _base("session_end", ts, session_id, entry.get("repo_id"),
                       entry.get("family_id"))
         event["reason"] = _str(payload.get("reason"))
-        usagelog.append(event)
+        usagelog.append(event, block=False)    # bounded: this hook is sync
     except Exception as e:
         _log_error(e)
 
@@ -579,14 +737,16 @@ def _tool_event(payload, base, cwd, root):
     elif tool == "Grep":
         base["grep"] = {"pattern": clean_pattern(ti.get("pattern"), root),
                         "glob": clean_pattern(ti.get("glob"), root),
-                        "output_mode": _str(ti.get("output_mode"), 32)}
+                        "output_mode": ti.get("output_mode")
+                        if ti.get("output_mode") in OUTPUT_MODES else None}
     elif tool == "Glob":
         base["glob"] = {"pattern": clean_pattern(ti.get("pattern"), root)}
     elif tool == "Bash":
         kind, segments = bash_segments(ti.get("command"), cwd, root)
         base["bash"] = {"kind": kind, "segments": segments}
-    elif outside:
-        # a file outside the repo is not ours to read, not even for a count
+    elif outside or failed:
+        # a file outside the repo is not ours to read, not even for a count;
+        # a failed edit changed nothing, so it has no line range
         base["edit"] = {"start_line": None, "end_line": None,
                         "lines_source": None, "created": None}
     else:
@@ -596,10 +756,13 @@ def _tool_event(payload, base, cwd, root):
 
 def handle(payload, claude_pid, ts=None):
     """Build and append the event for one hook payload. Returns the event, or
-    None when nothing is logged (unknown session, repo not enabled)."""
+    None when nothing is logged (capture off, unknown session, repo not
+    enabled)."""
     state = _load_state(claude_pid)
     if state is None or not isinstance(payload, dict):
         return None
+    if not usagelog.capture_enabled():
+        return None          # the off switch also stops running sessions
     session_id = payload.get("session_id")
     entry = state["sessions"].get(session_id) \
         if isinstance(session_id, str) else None
@@ -610,6 +773,8 @@ def handle(payload, claude_pid, ts=None):
         cwd = entry["cwd"]
         root, repo_id, family_id = \
             entry["root"], entry["repo_id"], entry["family_id"]
+        if not _family_enabled(family_id):
+            return None      # disabled since the session started
     else:
         repo = _resolve_repo(cwd)
         if repo is None:
@@ -639,6 +804,7 @@ def main():
     try:
         signal.signal(signal.SIGALRM, _give_up)
         signal.alarm(HARD_TIMEOUT_S)
+        os.environ["GIT_OPTIONAL_LOCKS"] = "0"     # for every git call below
         # capture.sh exec'd this process, so its parent is the Claude process
         claude_pid = os.getppid()
         if _state_path(claude_pid).exists():

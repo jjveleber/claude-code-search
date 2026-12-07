@@ -910,7 +910,7 @@ def test_search_response_is_not_delayed_by_logging(monkeypatch, tmp_path):
         time.sleep(0.7)
         return None
 
-    monkeypatch.setattr(daemon_mod, "_git_line", slow_git)
+    monkeypatch.setattr(usagelog, "git_out", slow_git)
     t0 = time.time()
     resp = d.cmd_search({"repo": str(repo), "query": "q"})
     took = time.time() - t0
@@ -1016,3 +1016,50 @@ def test_real_search_writes_full_v2_record(daemon, tmp_path):
     assert recs[1]["index"]["dirty"] is True
     assert [c["returned"] for c in recs[1]["candidates"]] == [True, False]
     assert [c["block"] for c in recs[1]["candidates"]] == [1, None]
+
+
+# ---- review round ----------------------------------------------------------
+def test_search_record_query_has_no_outside_paths(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    assert d.cmd_search({"repo": str(repo),
+                         "query": "auth in /Users/alice/proj ~/x ../up"})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert rec["query"] == "auth in <abs> <abs> <abs>"
+    assert "alice" not in paths.usage_log_path().read_text()
+
+
+def test_log_thread_git_calls_take_no_locks_and_spawn_no_extra_git(
+        monkeypatch, tmp_path):
+    """`git status` after a search must not take .git/index.lock (a concurrent
+    `git add` would fail), and the log thread asks git two things only."""
+    real = subprocess.run
+    seen = []
+
+    def spy(argv, *a, **kw):
+        if argv and argv[0] == "git" \
+                and threading.current_thread().name == "usage-log":
+            seen.append((list(argv), kw.get("env")))
+        return real(argv, *a, **kw)
+
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert len(rec["index"]["head"]) == 40 and rec["index"]["dirty"] is False
+    assert [argv[4] for argv, _ in seen] == ["rev-parse", "status"], seen
+    for argv, env in seen:
+        assert argv[:2] == ["git", "--no-optional-locks"], argv
+        assert env["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_search_status_does_not_touch_the_git_index(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    index = repo / ".git" / "index"
+    os.utime(repo / "a.py")           # stale stat info: plain status rewrites
+    before = (index.read_bytes(), index.stat().st_mtime_ns)
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    _search_records(d)
+    d.queue.stop()
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before

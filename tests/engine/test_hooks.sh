@@ -300,6 +300,44 @@ BEFORE=$(count_events tool)
 "$ROOT/hooks/capture.sh" < "$TMP/tool.json"
 [ "$(count_events tool)" = "$BEFORE" ] || fail "ended session still captured"
 
+# Test 16b: both session hooks, run in a project that has its own top-level
+# "engine" package and a "json.py", import the plugin's engine and the
+# standard library, never the project's files, and still do their work.
+BEFORE_START=$(count_events session_start)
+BEFORE_END=$(count_events session_end)
+mkdir -p "$REPO/engine"
+echo "open('$TMP/project-code-ran', 'w').close()" > "$REPO/engine/__init__.py"
+cp "$REPO/engine/__init__.py" "$REPO/json.py"
+SID3="0c9c1d6e-3f0a-4d7e-9a53-000000000003"
+echo "{\"session_id\":\"$SID3\",\"cwd\":\"$REPO\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}" > "$TMP/start3.json"
+echo "{\"session_id\":\"$SID3\",\"cwd\":\"$REPO\",\"hook_event_name\":\"SessionEnd\",\"reason\":\"other\"}" > "$TMP/end3.json"
+CODE_SEARCH_SKIP_DAEMON=1 "$ROOT/hooks/session_start.sh" < "$TMP/start3.json" \
+    > "$TMP/out16b" 2> "$TMP/err16b" || fail "session_start non-zero in such a project"
+grep -q "Precision Protocol" "$TMP/out16b" \
+    || fail "session_start gave no protocol in a project with an engine package"
+grep -q "session_pid=$$" "$TMP/err16b" || fail "session_start did not reach the watch"
+CODE_SEARCH_SKIP_DAEMON=1 "$ROOT/hooks/session_end.sh" < "$TMP/end3.json" \
+    > "$TMP/out16b" 2> "$TMP/err16b" || fail "session_end non-zero in such a project"
+grep -q "session_pid=$$" "$TMP/err16b" || fail "session_end did not reach the unwatch"
+rm -rf "$REPO/engine" "$REPO/json.py"
+[ ! -e "$TMP/project-code-ran" ] \
+    || fail "a session hook imported the project's own engine package or json.py"
+[ "$(count_events session_start)" = "$((BEFORE_START + 1))" ] \
+    || fail "session_start not logged from such a project"
+[ "$(count_events session_end)" = "$((BEFORE_END + 1))" ] \
+    || fail "session_end not logged from such a project"
+
+# Test 16c: a session start in a repo that is not enabled removes a state
+# file left under the caller's pid (a dead Claude process whose pid was
+# reused), so capture.sh stops at its gate again.
+[ -e "$STATE" ] || fail "expected the state file to still exist before Test 16c"
+mkdir -p "$TMP/plain"
+echo "{\"session_id\":\"s9\",\"cwd\":\"$TMP/plain\"}" > "$TMP/start9.json"
+"$ROOT/hooks/session_start.sh" < "$TMP/start9.json" > "$TMP/out16c" 2>&1 \
+    || fail "session_start non-zero in a repo that is not enabled"
+[ ! -s "$TMP/out16c" ] || fail "session_start printed: $(cat "$TMP/out16c")"
+[ ! -e "$STATE" ] || fail "stale state file survived a not-enabled session start"
+
 # Test 17: capture.sh parses and stays bash 3.2 safe
 bash -n "$ROOT/hooks/capture.sh" || fail "capture.sh does not parse"
 if grep -q -e '\[\[' -e 'declare' -e '<(' "$ROOT/hooks/capture.sh"; then
