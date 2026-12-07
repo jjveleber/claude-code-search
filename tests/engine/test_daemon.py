@@ -796,7 +796,8 @@ class _FakeTraceRI:
         return 7
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
-               trace=None):
+               trace=None, bm25_weight=1.0):
+        self.settings = (use_bm25, bm25_weight)
         if self.results is not None:
             trace.update(candidates=[], bm25_active=False, n_candidates=7,
                          filter="file_type")
@@ -1024,10 +1025,12 @@ class _FakeReplayRI(_FakeTraceRI):
         super().__init__(results)
         self.raises = raises
         self.calls = []
+        self.weights = []
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
-               trace=None, replay_bm25=False):
+               trace=None, replay_bm25=False, bm25_weight=1.0):
         self.calls.append((query, n_results, all_files, use_bm25, replay_bm25))
+        self.weights.append(bm25_weight)
         if self.raises is not None:
             raise self.raises
         return super().search(query, n_results, all_files, use_bm25, trace)
@@ -1232,3 +1235,163 @@ def test_stored_query_equals_the_hook_search_pattern(monkeypatch, tmp_path,
     assert seg["pattern"] == rec["query"]
     if any(w.startswith(("/", "~", "..")) for w in " ".join(words).split()):
         assert "<abs>" in rec["query"]
+
+
+# ---- effective search settings (step 11; spec 5.5) ---------------------------
+TUNED = {"at": "2026-12-01T10:00:00Z", "queries": 60, "mrr_before": 0.3,
+         "mrr_after": 0.6, "previous": {"bm25": False, "bm25_weight": 1.0}}
+
+
+def test_search_uses_the_flag_or_the_registry_and_logs_what_it_used(
+        monkeypatch, tmp_path):
+    from engine import registry
+    ri = _FakeTraceRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    req = {"repo": str(repo), "query": "idle exit"}
+    # defaults: no BM25, weight 1.0
+    assert d.cmd_search(dict(req))["ok"]
+    assert ri.settings == (False, 1.0)
+    # the caller's flag alone
+    assert d.cmd_search(dict(req, use_bm25=True))["ok"]
+    assert ri.settings == (True, 1.0)
+    # the registry alone, as `tune --apply` writes it
+    registry.set_search_settings(repo, True, 2.0, TUNED)
+    assert d.cmd_search(dict(req))["ok"]
+    assert ri.settings == (True, 2.0)
+    assert d.cmd_search(dict(req, use_bm25=False))["ok"]
+    assert ri.settings == (True, 2.0)
+    # BM25 off in the registry, weight kept: the flag still turns it on
+    registry.set_search_settings(repo, False, 0.5, TUNED)
+    assert d.cmd_search(dict(req))["ok"]
+    assert ri.settings == (False, 0.5)
+    assert d.cmd_search(dict(req, use_bm25=True))["ok"]
+    assert ri.settings == (True, 0.5)
+    # after a reset the defaults are back
+    registry.set_search_settings(repo, False, 1.0, None)
+    assert d.cmd_search(dict(req))["ok"]
+    assert ri.settings == (False, 1.0)
+    recs = _search_records(d, want=7)
+    d.queue.stop()
+    assert sorted((r["settings"]["use_bm25"], r["settings"]["bm25_weight"])
+                  for r in recs) == sorted([
+        (False, 1.0), (True, 1.0), (True, 2.0), (True, 2.0), (False, 0.5),
+        (True, 0.5), (False, 1.0)])
+
+
+def test_file_change_reindex_follows_the_registry_bm25_flag(monkeypatch,
+                                                            tmp_path):
+    """The watch was created while BM25 was off. After the registry flag
+    flips (tune --apply), the next file-change reindex must build the
+    corpus, or searches would fuse a stale one."""
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    made = []
+
+    class FakeWatch:
+        def __init__(self, root, on_change):
+            self.on_change = on_change
+            made.append(self)
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(daemon_mod, "RepoWatch", FakeWatch)
+    d = daemon_mod.Daemon()
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: None)
+    queued = []
+    monkeypatch.setattr(d, "_queue_index",
+                        lambda rid, root, bm25, seed_from=None:
+                        queued.append((rid, bm25)))
+    assert d.cmd_watch({"repo": str(repo), "session_pid": os.getpid()})["ok"]
+    made[0].on_change()
+    assert queued == [(reg.repo_id, False)] * 2
+    registry.set_search_settings(repo, True, 1.0, TUNED)
+    made[0].on_change()
+    assert queued[-1] == (reg.repo_id, True)
+    registry.set_search_settings(repo, False, 1.0, None)
+    made[0].on_change()
+    assert queued[-1] == (reg.repo_id, False)
+    d.queue.stop()
+
+
+def test_replay_accepts_bm25_weight(monkeypatch, tmp_path):
+    from engine import registry
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    req = {"cmd": "replay", "repo": str(repo), "query": "q", "use_bm25": True}
+    for sent, used in ((2.0, 2.0), (0.5, 0.5), (1, 1.0), (None, 1.0),
+                       ("2.0", 1.0), (0, 1.0), (-1.0, 1.0), (True, 1.0)):
+        assert d.handle(dict(req, bm25_weight=sent))["ok"]
+        assert ri.weights[-1] == used and isinstance(ri.weights[-1], float)
+    assert d.handle(req)["ok"] and ri.weights[-1] == 1.0
+    # replay never reads the family's own weight: the request decides
+    registry.set_search_settings(repo, True, 2.0, TUNED)
+    assert d.handle(req)["ok"] and ri.weights[-1] == 1.0
+    assert d.handle(dict(req, use_bm25=False))["ok"]
+    assert ri.calls[-1][3] is False
+    assert not paths.usage_log_path().exists()
+    d.queue.stop()
+
+
+def test_real_search_after_apply_uses_and_logs_the_applied_settings(
+        daemon, tmp_path):
+    """The real daemon: the registry turns BM25 on with weight 2.0, the
+    reindex builds the corpus without the caller asking for BM25, and a plain
+    search then fuses BM25 and logs the effective settings. Replay with a
+    stored corpus honours the weight it is given."""
+    from engine import registry
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    _git("add", ".", cwd=repo)
+    reg = registry.enable(repo)
+    assert _req({"cmd": "watch", "repo": str(repo),
+                 "session_pid": os.getpid()})["ok"]
+    search = {"cmd": "search", "repo": str(repo),
+              "query": "zebra_crossing_signal"}
+    assert _req(search)["ok"]
+    corpus = paths.index_dir(reg.repo_id) / "bm25_corpus.json"
+    assert not corpus.exists()
+
+    registry.set_search_settings(repo, True, 2.0, TUNED)
+    assert _req({"cmd": "reindex", "repo": str(repo)})["ok"]
+    deadline = time.time() + 120
+    while not corpus.exists():
+        assert time.time() < deadline, "corpus was never built"
+        time.sleep(0.2)
+    while True:                           # the job drops the caches last
+        st = _req({"cmd": "status"})
+        if not st["queue_pending"] and not st["queue_active"]:
+            break
+        assert time.time() < deadline
+        time.sleep(0.2)
+    assert _req(search)["ok"]
+    recs = _search_records(want=2)
+    assert recs[0]["settings"]["use_bm25"] is False
+    assert recs[0]["settings"]["bm25_active"] is False
+    assert recs[0]["settings"]["bm25_weight"] == 1.0
+    s = recs[1]["settings"]
+    assert (s["use_bm25"], s["bm25_active"], s["bm25_weight"]) \
+        == (True, True, 2.0)
+    top = recs[1]["candidates"][0]
+    assert top["rrf"] == pytest.approx(
+        (1.0 / (60 + top["sem_rank"]) if top["sem_rank"] else 0.0)
+        + (2.0 / (60 + top["bm25_rank"]) if top["bm25_rank"] else 0.0))
+
+    def replay(weight):
+        resp = _req({"cmd": "replay", "repo": str(repo), "use_bm25": True,
+                     "query": "zebra_crossing_signal", "n_results": 5,
+                     "bm25_weight": weight})
+        assert resp["ok"], resp
+        return [(c["path"], c["start_line"]) for c in resp["candidates"]]
+    # the weight the search used gives the order the search logged
+    assert replay(2.0) == [(c["path"], c["start_line"])
+                           for c in recs[1]["candidates"]]
+    assert replay(1.0)[0] == ("widget.py", 1)
+    # replay wrote no usage record
+    assert len(_search_records(want=2)) == 2

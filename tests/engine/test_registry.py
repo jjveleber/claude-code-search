@@ -124,3 +124,69 @@ def test_gc_reaps_dead_paths(tmp_path, monkeypatch):
     registry.save(reg)
     reaped = registry.gc(days=7)
     assert reaped == [rid]
+
+
+# ---- search settings (step 11; spec 5.5) -------------------------------------
+def test_resolve_defaults_when_search_is_absent(tmp_path):
+    repo = make_repo(tmp_path)
+    assert registry.resolve(repo).bm25_weight == 1.0     # not enabled
+    assert registry.resolve(tmp_path).bm25_weight == 1.0  # not a repo
+    r = registry.enable(repo)
+    assert (r.bm25, r.bm25_weight) == (False, 1.0)
+    assert "search" not in registry.load()["repos"][r.family_id]
+
+
+def test_set_search_settings_round_trip(tmp_path):
+    repo = make_repo(tmp_path)
+    other = make_repo(tmp_path, name="other")
+    r = registry.enable(repo)
+    registry.enable(other, bm25=True)
+    other_before = dict(registry.load()["repos"][repoident.repo_id(other)])
+    tuned = {"at": "2026-12-20T10:00:00Z", "queries": 84,
+             "mrr_before": 0.52, "mrr_after": 0.61,
+             "previous": {"bm25": False, "bm25_weight": 1.0}}
+    registry.set_search_settings(repo, True, 2, tuned)
+    fam = registry.load()["repos"][r.family_id]
+    assert fam["bm25"] is True
+    assert fam["search"] == {"bm25_weight": 2.0, "tuned": tuned}
+    assert isinstance(fam["search"]["bm25_weight"], float)
+    assert set(fam) == {"main_path", "enabled_at", "bm25", "worktrees",
+                        "search"}
+    r2 = registry.resolve(repo)
+    assert (r2.bm25, r2.bm25_weight, r2.registered) == (True, 2.0, True)
+    # a worktree of the family resolves to the same settings
+    wt = tmp_path / "wt"
+    _git("worktree", "add", str(wt), "-b", "feat", cwd=repo)
+    rw = registry.resolve(wt)
+    assert (rw.bm25, rw.bm25_weight) == (True, 2.0)
+    # tuned=None removes `search`: the weight is the default again
+    registry.set_search_settings(wt, False, 1.0, None)
+    fam = registry.load()["repos"][r.family_id]
+    assert "search" not in fam and fam["bm25"] is False
+    assert registry.resolve(repo).bm25_weight == 1.0
+    # the other family was never touched
+    assert registry.load()["repos"][repoident.repo_id(other)] == other_before
+    # enable after tuning keeps the settings
+    registry.set_search_settings(repo, True, 0.5, tuned)
+    registry.enable(repo)
+    r3 = registry.resolve(repo)
+    assert (r3.bm25, r3.bm25_weight) == (True, 0.5)
+
+
+def test_set_search_settings_needs_an_enabled_family(tmp_path):
+    repo = make_repo(tmp_path)
+    with pytest.raises(registry.NotEnabledError):
+        registry.set_search_settings(repo, True, 1.0, {})
+    assert registry.load() == {"repos": {}}
+
+
+@pytest.mark.parametrize("search", [
+    None, "zq", [], {}, {"bm25_weight": "2.0"}, {"bm25_weight": None},
+    {"bm25_weight": 0}, {"bm25_weight": -1.5}, {"bm25_weight": True}])
+def test_resolve_ignores_an_unusable_weight(tmp_path, search):
+    repo = make_repo(tmp_path)
+    r = registry.enable(repo)
+    reg = registry.load()
+    reg["repos"][r.family_id]["search"] = search
+    registry.save(reg)
+    assert registry.resolve(repo).bm25_weight == 1.0

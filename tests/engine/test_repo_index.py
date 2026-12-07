@@ -422,3 +422,92 @@ def test_search_trace_bm25_only_candidate_and_filtered_chunk(tmp_path):
         assert c["bm25_score"] is None and isinstance(c["sem_dist"], float)
         assert c["rrf"] == pytest.approx(1.0 / (60 + c["sem_rank"]))
     assert len(bm25_only) + len(sem_only) < len(cands) or sem_only
+
+
+# ---- BM25 fusion weight (step 11; spec 5.1) ----------------------------------
+def _rrf_merge_before_step_11(semantic_ids, bm25_ids, k=60):
+    """The fusion as it was before the weight existed, kept here to pin
+    that weight 1.0 changes nothing."""
+    scores = {}
+    for rank, cid in enumerate(semantic_ids, 1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    for rank, cid in enumerate(bm25_ids, 1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    return sorted(scores, key=lambda c: scores[c], reverse=True)
+
+
+def test_rrf_weight_one_is_the_unweighted_fusion():
+    import random
+    from engine.repo_index import _rrf_merge
+    rng = random.Random(7)
+    ids = ["c%d" % i for i in range(60)]
+    for _ in range(200):
+        sem = rng.sample(ids, rng.randint(0, 40))
+        bm = rng.sample(ids, rng.randint(0, 40))
+        want = _rrf_merge_before_step_11(sem, bm)
+        assert _rrf_merge(sem, bm) == want
+        assert _rrf_merge(sem, bm, bm25_weight=1.0) == want
+
+
+def test_rrf_weight_moves_bm25_candidates():
+    from engine.repo_index import _rrf_merge
+    sem, bm = ["a", "b", "c", "d"], ["x", "c"]
+    assert _rrf_merge(sem, bm) == ["c", "a", "x", "b", "d"]
+    # a large weight: BM25's own order first, then the rest
+    assert _rrf_merge(sem, bm, bm25_weight=100.0) == ["x", "c", "a", "b", "d"]
+    # a small weight: the BM25-only chunk falls behind every semantic one
+    assert _rrf_merge(sem, bm, bm25_weight=0.01) == ["a", "b", "c", "d", "x"]
+
+
+def test_search_bm25_weight(tmp_path):
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    _git("add", ".", cwd=repo)
+    ri = RepoIndex(repo, tmp_path / "idx")
+    ri.index(use_bm25=True)
+    # a query about the handlers that also names the zebra: the widget chunk
+    # is BM25's best hit and far down the semantic list
+    q = "handler request dispatch zebra"
+    base, one, heavy, light = {}, {}, {}, {}
+    r_base = ri.search(q, n_results=3, use_bm25=True, trace=base)
+    r_one = ri.search(q, n_results=3, use_bm25=True, trace=one,
+                      bm25_weight=1.0)
+    ri.search(q, n_results=3, use_bm25=True, trace=heavy, bm25_weight=1000.0)
+    ri.search(q, n_results=3, use_bm25=True, trace=light, bm25_weight=0.02)
+    plain = {}
+    r_plain = ri.search(q, n_results=3, trace=plain)
+    r_plain_weighted = ri.search(q, n_results=3, bm25_weight=1000.0)
+    ri.close()
+
+    # weight 1.0 is today's ranking, exactly: results, order and scores
+    assert r_one == r_base and one == base
+    sem = [c["chunk_id"] for c in sorted(
+        (c for c in base["candidates"] if c["sem_rank"]),
+        key=lambda c: c["sem_rank"])]
+    bm = [c["chunk_id"] for c in sorted(
+        (c for c in base["candidates"] if c["bm25_rank"]),
+        key=lambda c: c["bm25_rank"])]
+    assert [c["chunk_id"] for c in base["candidates"]] \
+        == _rrf_merge_before_step_11(sem, bm)
+
+    def rank_of(trace, path="widget.py"):
+        return next(c["rank"] for c in trace["candidates"]
+                    if c["path"] == path)
+    widget = next(c for c in base["candidates"] if c["path"] == "widget.py")
+    assert widget["bm25_rank"] == 1
+    assert widget["sem_rank"] is None or widget["sem_rank"] > 1
+    # a large weight moves BM25's best chunk to the top, a small one down
+    assert rank_of(heavy) == 1
+    assert rank_of(light) > rank_of(base) >= rank_of(heavy)
+    assert [c["chunk_id"] for c in heavy["candidates"]][:len(bm)] == bm
+    top = heavy["candidates"][0]
+    assert top["rrf"] == pytest.approx(
+        (1.0 / (60 + top["sem_rank"]) if top["sem_rank"] else 0.0)
+        + 1000.0 / (60 + top["bm25_rank"]))
+    # without BM25 the weight has nothing to act on
+    assert r_plain_weighted == r_plain
+    assert all(c["rrf"] is None for c in plain["candidates"])

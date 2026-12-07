@@ -25,6 +25,7 @@ class Resolved:
     main_path: str | None
     bm25: bool
     main_repo_id: str | None
+    bm25_weight: float = 1.0
 
 
 def _now() -> str:
@@ -85,7 +86,40 @@ def resolve(worktree_root: Path) -> Resolved:
         main_path=fam["main_path"],
         bm25=fam.get("bm25", False),
         main_repo_id=repoident.repo_id(Path(fam["main_path"])),
+        bm25_weight=_bm25_weight(fam),
     )
+
+
+def _bm25_weight(fam: dict) -> float:
+    """The family's BM25 fusion weight: `search.bm25_weight` when it is a
+    positive number, else the default 1.0."""
+    search = fam.get("search")
+    w = search.get("bm25_weight") if isinstance(search, dict) else None
+    if isinstance(w, (int, float)) and not isinstance(w, bool) \
+            and 0 < w < float("inf"):
+        return float(w)
+    return 1.0
+
+
+def set_search_settings(worktree_root: Path, bm25: bool, bm25_weight: float,
+                        tuned: dict | None) -> None:
+    """Store the search settings of the family of `worktree_root` (written by
+    `code-search tune --apply`): the `bm25` flag, and `search` holding the
+    fusion weight and the `tuned` record. `tuned=None` removes `search`, so
+    the weight is the default again (`tune --reset`)."""
+    r = resolve(worktree_root)
+    if not r.family_enabled:
+        raise NotEnabledError(f"family not enabled for {worktree_root}")
+    with _locked():
+        reg = load()
+        fam = reg["repos"][r.family_id]
+        fam["bm25"] = bool(bm25)
+        if tuned is None:
+            fam.pop("search", None)
+        else:
+            fam["search"] = {"bm25_weight": float(bm25_weight),
+                             "tuned": tuned}
+        _write(reg)
 
 
 def enable(worktree_root: Path, bm25: bool = False) -> Resolved:

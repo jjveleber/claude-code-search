@@ -43,12 +43,12 @@ def _tokenize_for_bm25(text):
     return [t for t in text.lower().split() if len(t) > 1]
 
 
-def _rrf_merge(semantic_ids, bm25_ids, k=RRF_K):
+def _rrf_merge(semantic_ids, bm25_ids, k=RRF_K, bm25_weight=1.0):
     scores = {}
     for rank, cid in enumerate(semantic_ids, 1):
         scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
     for rank, cid in enumerate(bm25_ids, 1):
-        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+        scores[cid] = scores.get(cid, 0.0) + bm25_weight / (k + rank)
     return sorted(scores, key=lambda c: scores[c], reverse=True)
 
 
@@ -448,18 +448,20 @@ class RepoIndex:
             return self._replay_bm25
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
-               trace=None, replay_bm25=False):
+               trace=None, replay_bm25=False, bm25_weight=1.0):
         """When `trace` is a dict it is filled with what the search did
         (candidates in fused order, bm25_active, n_candidates, filter) for
         the usage log. The return value is the same either way.
         `replay_bm25` (replay only): with use_bm25 and no corpus on disk,
-        fuse an in-memory BM25 instead of searching semantic-only."""
+        fuse an in-memory BM25 instead of searching semantic-only.
+        `bm25_weight` multiplies the BM25 term of the fusion (1.0: plain
+        RRF)."""
         with self._in_use():
             return self._search(query, n_results, all_files, use_bm25, trace,
-                                replay_bm25)
+                                replay_bm25, bm25_weight)
 
     def _search(self, query, n_results, all_files, use_bm25, trace=None,
-                replay_bm25=False):
+                replay_bm25=False, bm25_weight=1.0):
         client = self._chroma()
         try:
             collection = client.get_collection(name=COLLECTION_NAME)
@@ -519,7 +521,8 @@ class RepoIndex:
             top_indices = sorted(range(len(bm25_scores)),
                                  key=lambda i: bm25_scores[i], reverse=True)[:n_candidates]
             bm25_ids = [id_list[i] for i in top_indices]
-            merged_ids = _rrf_merge(semantic_ids, bm25_ids)
+            merged_ids = _rrf_merge(semantic_ids, bm25_ids,
+                                    bm25_weight=bm25_weight)
         else:
             merged_ids = semantic_ids
 
@@ -571,7 +574,8 @@ class RepoIndex:
                     if sr else None,
                     "bm25_rank": br,
                     "bm25_score": bm25_score.get(cid),
-                    "rrf": (sum(1.0 / (RRF_K + r) for r in (sr, br) if r)
+                    "rrf": ((1.0 / (RRF_K + sr) if sr else 0.0)
+                            + (bm25_weight / (RRF_K + br) if br else 0.0)
                             if bm25_active else None),
                 })
             trace["candidates"] = candidates
