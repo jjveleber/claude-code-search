@@ -3,4 +3,12 @@
 set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -m engine.cli "$@"
+# Not `python3 -m engine.cli`: that puts the working directory (the user's
+# project) first on sys.path, and a project's own `engine` package or
+# `json.py` would be imported in place of ours. `-c` puts "" there, which the
+# bootstrap drops before any other import. (`-P` needs Python 3.11.)
+exec python3 -c 'import sys
+sys.path[:] = [p for p in sys.path if p]
+sys.argv[0] = "code-search"
+from engine.cli import main
+sys.exit(main())' "$@"

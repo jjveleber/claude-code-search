@@ -381,3 +381,44 @@ def test_replay_bm25_is_built_in_memory_and_never_used_by_a_real_search(
     with pytest.raises(repo_index.ReplayBM25Unavailable):
         ri.search("authenticate", use_bm25=True, trace={}, replay_bm25=True)
     assert ri._replay_bm25 is None
+
+
+def test_search_trace_bm25_only_candidate_and_filtered_chunk(tmp_path):
+    """Two trace cases the fused list can hold: a chunk that only BM25 found
+    (no semantic rank or distance), and a BM25 hit that the file filter drops
+    (never a candidate, and the ranks stay 1..n)."""
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "NOTES.md").write_text(
+        "# quokka\nquokka quokka marsupial notes quokka\n")
+    _git("add", ".", cwd=repo)
+    ri = RepoIndex(repo, tmp_path / "idx")
+    ri.index(use_bm25=True)
+    plain = ri.search("quokka", n_results=1, use_bm25=True)
+    trace = {}
+    traced = ri.search("quokka", n_results=1, use_bm25=True, trace=trace)
+    ri.close()
+    assert traced == plain
+    cands = trace["candidates"]
+    assert trace["bm25_active"] is True and trace["n_candidates"] == 4
+    assert trace["filter"] == "file_type"
+    # the doc chunk is BM25's best hit and is filtered out
+    assert all(c["path"] != "NOTES.md" for c in cands)
+    assert all(c["file_type"] in ("prod", "test") for c in cands)
+    assert [c["rank"] for c in cands] == list(range(1, len(cands) + 1))
+    assert [c["returned"] for c in cands] == [True] + [False] * (len(cands) - 1)
+    assert len(cands) <= 8
+    bm25_only = [c for c in cands if c["sem_rank"] is None]
+    assert bm25_only, "expected a chunk that only BM25 put in the list"
+    for c in bm25_only:
+        assert c["sem_dist"] is None
+        assert isinstance(c["bm25_rank"], int)
+        assert isinstance(c["bm25_score"], float)
+        assert c["rrf"] == pytest.approx(1.0 / (60 + c["bm25_rank"]))
+    sem_only = [c for c in cands if c["bm25_rank"] is None]
+    for c in sem_only:
+        assert c["bm25_score"] is None and isinstance(c["sem_dist"], float)
+        assert c["rrf"] == pytest.approx(1.0 / (60 + c["sem_rank"]))
+    assert len(bm25_only) + len(sem_only) < len(cands) or sem_only

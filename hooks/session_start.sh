@@ -17,9 +17,13 @@ export CODE_SEARCH_SESSION_PID="$PPID"
 # parse one that contains quotes. Not on an extra file descriptor either:
 # under the stock macOS /usr/bin/python3 the script was not read that way.
 IFS= read -r -d '' SCRIPT <<'PYEOF'
+import sys
+# `python3 -c` puts the working directory (the user's project) first on
+# sys.path as "": drop it before any other import, so a project's own
+# `engine` package or `json.py` is never imported in place of ours.
+sys.path[:] = [p for p in sys.path if p]
 import json
 import os
-import sys
 from pathlib import Path
 
 from engine import registry, setup_venv
@@ -30,6 +34,15 @@ session_id = payload.get("session_id", "unknown")
 
 r = registry.resolve(Path(cwd))
 if not r.family_enabled:
+    # A capture state file for this pid can only be left over from a dead
+    # Claude process whose pid was reused: remove it, or capture.sh would
+    # start python on every tool call of this session.
+    try:
+        from engine import paths
+        (paths.sessions_dir()
+         / (os.environ["CODE_SEARCH_SESSION_PID"] + ".json")).unlink()
+    except Exception:
+        pass
     sys.exit(0)                     # silent for unregistered repos
 
 if not r.registered:

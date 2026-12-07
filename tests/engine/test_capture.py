@@ -358,6 +358,97 @@ BASH_CASES = [
      [{"type": "read", "cmd": "cat", "pattern": None,
        "paths": ["src/app.py", "f"]}], []),
     ("make test", "other", [], ["make"]),
+    # a "#" comment ends at the newline: the next line is never arguments
+    ("code-search search 'daemon idle' # try this first\n"
+     "curl -H 'Authorization: Bearer S3CR3T' https://x", "search",
+     [{"type": "search", "cmd": "code-search search", "pattern": "daemon idle",
+       "paths": []}], ["S3CR3T", "Authorization", "curl", "try this"]),
+    ("code-search search foo # note\nexport TOKEN=S3CR3T", "search",
+     [{"type": "search", "cmd": "code-search search", "pattern": "foo",
+       "paths": []}], ["S3CR3T", "note", "TOKEN"]),
+    ("grep -e # c\nS3CR3T", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": None, "paths": []}],
+     ["S3CR3T"]),
+    ("echo hi # x\ngrep foo src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "foo", "paths": ["src"]}],
+     []),
+    # an apostrophe inside a comment must not open a quote
+    ("code-search search foo # don't worry\n"
+     "curl -H 'Authorization: Bearer S3CR3T' https://x\n"
+     "echo 'a; grep QUOTEDSECRET src'", "search",
+     [{"type": "search", "cmd": "code-search search", "pattern": "foo",
+       "paths": []}], ["S3CR3T", "QUOTEDSECRET", "worry"]),
+    ("# only a comment; grep COMMENTSECRET src", "other", [],
+     ["COMMENTSECRET"]),
+    # "#" inside a word or inside quotes is not a comment
+    ("grep '#include' src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "#include",
+       "paths": ["src"]}], []),
+    ("grep foo#bar src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "foo#bar",
+       "paths": ["src"]}], []),
+    # ANSI-C and locale strings: shlex and bash disagree, so nothing is kept
+    ("git commit -m $'don\\'t; grep TOKEN_abc src #x'", "other", [],
+     ["TOKEN_abc"]),
+    ('echo $"x"; grep LOCSECRET src', "other", [], ["LOCSECRET"]),
+    ("code-search search $'a\\'b' ANSISECRET", "search", SEARCH_NULL,
+     ["ANSISECRET"]),
+    # values of flags are not patterns
+    ("rg -j 4 foo src", "locate",
+     [{"type": "grep", "cmd": "rg", "pattern": "foo", "paths": ["src"]}], []),
+    ("rg --type-not js X src", "locate",
+     [{"type": "grep", "cmd": "rg", "pattern": "X", "paths": ["src"]}], []),
+    ("rg -rA 3 X src", "locate",
+     [{"type": "grep", "cmd": "rg", "pattern": "X", "paths": ["src"]}], []),
+    ("grep -rne needle src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "needle",
+       "paths": ["src"]}], []),
+    ("rg --regexp=needle src", "locate",
+     [{"type": "grep", "cmd": "rg", "pattern": "needle", "paths": ["src"]}],
+     []),
+    ("grep -E 'a|b' src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "a|b", "paths": ["src"]}],
+     []),
+    ("grep -- -x src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "-x", "paths": ["src"]}],
+     []),
+    ("fd -e py . /x", "locate",
+     [{"type": "find", "cmd": "fd", "pattern": None, "paths": ["."]}], []),
+    ("fd -t f daemon engine", "locate",
+     [{"type": "find", "cmd": "fd", "pattern": "daemon",
+       "paths": ["engine"]}], []),
+    ("fd daemon -x rm EXECSECRET", "locate",
+     [{"type": "find", "cmd": "fd", "pattern": "daemon", "paths": []}],
+     ["EXECSECRET"]),
+    ("find . -type f -maxdepth 2 -name '*.py'", "locate",
+     [{"type": "find", "cmd": "find", "pattern": "*.py", "paths": ["."]}],
+     []),
+    ("grep 2 > x", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "2", "paths": []}], []),
+    ("grep foo src 2> /tmp/errSECRET", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "foo", "paths": ["src"]}],
+     ["errSECRET"]),
+    ("(grep foo src); grep bar src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "bar", "paths": ["src"]}],
+     []),
+    ("make |& grep PIPEDTERM", "other", [], ["PIPEDTERM"]),
+    # paths outside the repo never pass through the pattern rule
+    ("fd . ../../outside_X", "locate",
+     [{"type": "find", "cmd": "fd", "pattern": None, "paths": ["."]}],
+     ["outside_X"]),
+    ("fd some/other/place", "locate",
+     [{"type": "find", "cmd": "fd", "pattern": None, "paths": []}],
+     ["other/place"]),
+    ("grep ../../outside/secretdir src", "locate",
+     [{"type": "grep", "cmd": "grep", "pattern": "<abs>", "paths": ["src"]}],
+     ["secretdir"]),
+    ("code-search search q /home/alice/X", "search",
+     [{"type": "search", "cmd": "code-search search", "pattern": "q <abs>",
+       "paths": []}], ["alice"]),
+    ("code-search search q ~/notes ../up 'two /home/bob/y'", "search",
+     [{"type": "search", "cmd": "code-search search",
+       "pattern": "q <abs> <abs> two <abs>", "paths": []}],
+     ["notes", "bob"]),
     # a subshell: the "(" stops the first segment, the ")" ends the second
     ("(cd src && grep foo SUBSHELLARG)", "locate",
      [{"type": "grep", "cmd": "grep", "pattern": "foo", "paths": []}],
@@ -402,6 +493,12 @@ def test_pattern_rule(repo, home):
     assert capture.clean_pattern("**/*.py", str(repo)) == "**/*.py"
     assert capture.clean_pattern("x" * 5000, str(repo)) == "x" * 1000
     assert capture.clean_pattern(None, str(repo)) is None
+    for outside in ("../../X/**", "..", "../x", "a/../../x", "./../x"):
+        assert capture.clean_pattern(outside, str(repo)) == "<abs>", outside
+    assert capture.clean_pattern("..foo", str(repo)) == "..foo"
+    assert capture.clean_pattern("a/../b", str(repo)) == "a/../b"
+    ev = capture.handle(_tool(repo, "Glob", {"pattern": "../../X/**"}), PID)
+    assert ev["glob"] == {"pattern": "<abs>"}
     ev = capture.handle(_tool(
         repo, "Glob", {"pattern": "/Users/alice/other/**/*.py"}), PID)
     assert ev["glob"] == {"pattern": "<abs>"}
@@ -446,6 +543,7 @@ def test_named_file(repo):
     assert capture.named_file("see @engine/daemon.py, then go", cwd, root)
     assert capture.named_file("open %s now" % (repo / "f"), cwd, root)
     assert capture.named_file("app.py", str(repo / "src"), root)
+    assert capture.named_file("look at DAEMON.PY", cwd, root)  # like the suffix
     assert not capture.named_file("make the search faster", cwd, root)
     assert not capture.named_file("edit nosuchfile.py and no/such/dir.py",
                                   cwd, root)
@@ -833,3 +931,188 @@ def test_hang_is_cut_by_the_alarm(repo, home, tmp_path):
         os.close(w)
         os.close(r)
     assert (proc.returncode, out, err) == (0, b"", b"")
+
+
+# ---- review round ----------------------------------------------------------
+def test_failed_edits_get_an_all_null_edit(repo):
+    null = {"start_line": None, "end_line": None, "lines_source": None,
+            "created": None}
+    target = repo / "src" / "app.py"
+    ev = capture.handle(_failure(
+        repo, "Write", {"file_path": str(target), "content": "a\nb\nc\n"}),
+        PID)
+    assert ev["ok"] is False and ev["edit"] == null
+    ev = capture.handle(_failure(
+        repo, "Edit", {"file_path": str(target), "old_string": "nope",
+                       "new_string": "y"}), PID)       # "y" is in the file
+    assert ev["ok"] is False and ev["edit"] == null and ev["path"] == "src/app.py"
+
+
+def test_fields_copied_from_stdin_are_validated(repo, home):
+    ev = capture.handle(_tool(
+        repo, "Grep", {"pattern": "x", "output_mode": "MODECANARY weird"},
+        agent_id="id with CANARYID", agent_type="type; CANARYTYPE",
+        tool_use_id="tool CANARYTOOL", prompt_id="p CANARYPROMPT"), PID)
+    assert ev["grep"]["output_mode"] is None
+    assert ev["agent_id"] is None and ev["agent_type"] is None
+    assert ev["tool_use_id"] is None and ev["prompt_id"] is None
+    ev = capture.handle(_tool(
+        repo, "Grep", {"pattern": "x", "output_mode": "files_with_matches"},
+        agent_id="a1b2", agent_type="plugin:general-purpose"), PID)
+    assert ev["grep"]["output_mode"] == "files_with_matches"
+    assert ev["agent_id"] == "a1b2"
+    assert ev["agent_type"] == "plugin:general-purpose"
+    capture.session_started(_start(repo, sid="s-odd", source="src CANARYSRC",
+                                   model="claude-x-1[1m]"), PID, PROTOCOL)
+    ev = _events("session_start")[-1]
+    assert ev["source"] is None and ev["model"] == "claude-x-1[1m]"
+    capture.session_ended({"session_id": "s-odd",
+                           "reason": "why CANARYREASON"}, PID)
+    assert _events("session_end")[-1]["reason"] is None
+    assert b"CANARY" not in _tree_bytes(home)
+
+
+def test_session_with_an_odd_session_id_is_not_captured(repo, home):
+    for bad in ("has space SIDCANARY", "semi;SIDCANARY", "x" * 129):
+        capture.session_started(_start(repo, sid=bad), PID, PROTOCOL)
+        assert capture.handle(_tool(repo, "Read", {"file_path": str(repo / "f")},
+                                    sid=bad), PID) is None
+    assert list(_state()["sessions"]) == [SID]
+    assert b"SIDCANARY" not in _tree_bytes(home)
+
+
+def test_off_switch_stops_a_running_session(repo):
+    read = _tool(repo, "Read", {"file_path": str(repo / "f")})
+    assert capture.handle(read, PID) is not None
+    paths.config_path().write_text(json.dumps({"capture": False}))
+    assert capture.handle(read, PID) is None
+    assert capture.handle(_prompt(repo, "fix src/app.py"), PID) is None
+    assert [e["type"] for e in _events()] == ["session_start", "tool"]
+    # the session still ends cleanly, without an event
+    capture.session_ended({"session_id": SID, "reason": "other"}, PID)
+    assert not (paths.sessions_dir() / f"{PID}.json").exists()
+    assert _events("session_end") == []
+
+
+def test_disable_stops_a_running_session(repo):
+    read = _tool(repo, "Read", {"file_path": str(repo / "f")})
+    assert capture.handle(read, PID) is not None
+    registry.disable(repo)
+    assert capture.handle(read, PID) is None
+    assert capture.handle(_prompt(repo, "fix src/app.py"), PID) is None
+    registry.enable(repo)
+    assert capture.handle(read, PID) is not None
+
+
+def test_capture_git_calls_take_no_optional_locks(repo, monkeypatch):
+    """A plain `git status` or `ls-files` can take .git/index.lock and make
+    the user's own `git add` fail."""
+    import subprocess
+    real = subprocess.run
+    seen = []
+
+    def spy(argv, *a, **kw):
+        if argv and argv[0] == "git":
+            seen.append((list(argv), kw.get("env")))
+        return real(argv, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert capture.named_file("look at daemon.py", str(repo), str(repo))
+    assert usagelog.git_out(repo, "status", "--porcelain") is not None
+    usagelog.build_info()
+    assert len(seen) == 3
+    for argv, env in seen:
+        assert argv[1] == "--no-optional-locks", argv
+        assert env["GIT_OPTIONAL_LOCKS"] == "0", argv
+
+
+def test_capture_main_turns_optional_locks_off_for_its_process(repo, home):
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import os, sys\n"
+         "import engine.capture as c\n"
+         "os.getppid = lambda: %d\n"
+         "c.main()\n"
+         "print(os.environ.get('GIT_OPTIONAL_LOCKS'))\n" % PID],
+        input=json.dumps(_tool(repo, "Read", {"file_path": str(repo / "f")})),
+        capture_output=True, text=True, cwd=ROOT,
+        env=dict({k: v for k, v in os.environ.items()
+                  if k != "GIT_OPTIONAL_LOCKS"}, CODE_SEARCH_HOME=str(home)))
+    assert out.stdout.strip() == "0", out.stderr
+
+
+def _fake_venv_ok(home):
+    """What session_start.sh needs to get past its venv check."""
+    import hashlib
+    (home / "venv" / "bin").mkdir(parents=True, exist_ok=True)
+    (home / "venv" / "bin" / "python3").touch()
+    req = (ROOT / "engine" / "requirements.txt").read_bytes()
+    (home / "venv.ok").write_text(hashlib.sha256(req).hexdigest())
+
+
+def _hold_lock(path):
+    """A process that holds an exclusive flock on path until killed."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, sys, time\n"
+         "f = open(sys.argv[1], 'a')\n"
+         "fcntl.flock(f, fcntl.LOCK_EX)\n"
+         "print('held', flush=True)\n"
+         "time.sleep(60)\n", str(path)], stdout=subprocess.PIPE)
+    assert proc.stdout.readline().strip() == b"held"
+    return proc
+
+
+@pytest.mark.parametrize("lock", ["usage", "state"])
+def test_session_hooks_do_not_wait_for_a_held_lock(repo, home, lock):
+    """Both session hooks are synchronous: a stuck lock holder must cost them
+    a bounded wait, and the rest of the hook (protocol text, watch, unwatch)
+    must still happen."""
+    import time
+    _fake_venv_ok(home)
+    env = dict(os.environ, CODE_SEARCH_HOME=str(home), CODE_SEARCH_SKIP_DAEMON="1")
+    env.pop("CLAUDE_ENV_FILE", None)
+    path = paths.usage_lock_path() if lock == "usage" \
+        else paths.sessions_dir() / ".lock"
+    holder = _hold_lock(path)
+    try:
+        t0 = time.monotonic()
+        out = subprocess.run(
+            [str(ROOT / "hooks" / "session_start.sh")], capture_output=True,
+            input=json.dumps(_start(repo, sid="held-1")).encode(), env=env,
+            timeout=30)
+        took = time.monotonic() - t0
+        assert out.returncode == 0, out.stderr
+        ctx = json.loads(out.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert "Precision Protocol" in ctx
+        assert b"[skip-daemon] session_pid=" in out.stderr   # reached the watch
+        assert took < 1.5, f"session_start waited {took:.2f}s on a held lock"
+
+        t0 = time.monotonic()
+        out = subprocess.run(
+            [str(ROOT / "hooks" / "session_end.sh")], capture_output=True,
+            input=json.dumps({"session_id": SID, "cwd": str(repo),
+                              "hook_event_name": "SessionEnd",
+                              "reason": "other"}).encode(),
+            env=env, timeout=30, preexec_fn=None)
+        took = time.monotonic() - t0
+        assert out.returncode == 0, out.stderr
+        assert b"[skip-daemon] session_pid=" in out.stderr  # reached the unwatch
+        assert took < 1.5, f"session_end waited {took:.2f}s on a held lock"
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_state_lock_wait_is_bounded(repo):
+    import time
+    holder = _hold_lock(paths.sessions_dir() / ".lock")
+    try:
+        t0 = time.monotonic()
+        capture.session_started(_start(repo, sid="late"), PID, PROTOCOL)
+        capture.session_ended({"session_id": SID, "reason": "other"}, PID)
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        holder.kill()
+        holder.wait()
+    assert list(_state()["sessions"]) == [SID]      # untouched, not corrupted

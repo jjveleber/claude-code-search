@@ -6,7 +6,6 @@ import os
 import re
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -32,16 +31,6 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-
-
-def _git_line(root, *args):
-    """Stdout of a short git call, or None on failure or after 2 s."""
-    try:
-        r = subprocess.run(["git", "-C", str(root), *args],
-                           capture_output=True, text=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def acquire_pid_lock(pid_file: Path):
@@ -344,7 +333,8 @@ class Daemon:
                 return {"ok": False, "status": "index_error",
                         "error": f"embedding model unavailable: {err}"}
             return {"ok": False, "status": "warming"}
-        ri = self._repo_index(r.repo_id, repoident.repo_root(root))
+        repo_root = repoident.repo_root(root)
+        ri = self._repo_index(r.repo_id, repo_root)
         count = ri.count()
         if count == 0:
             # "empty" only if THIS repo's first index has finished (or was
@@ -356,11 +346,11 @@ class Daemon:
                 return {"ok": False, "status": "warming"}
             err = self.queue.failed(r.repo_id)
             if err:
-                self._log_search_async(r, root, req, "index_error")
+                self._log_search_async(r, repo_root, req, "index_error")
                 return {"ok": False, "status": "index_error", "error": err}
             if self.queue.succeeded(r.repo_id):
                 # We indexed it and it really has no indexable files.
-                self._log_search_async(r, root, req, "empty")
+                self._log_search_async(r, repo_root, req, "empty")
                 return {"ok": False, "status": "empty"}
             # count==0 but never indexed this daemon lifetime (fresh restart,
             # or a just-registered worktree). Self-heal: queue the first index
@@ -377,7 +367,8 @@ class Daemon:
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
         self._log_search_async(
-            r, root, req, "ok" if results else "no_results", results=results,
+            r, repo_root, req, "ok" if results else "no_results",
+            results=results,
             trace=trace, chunks=count, secs=time.time() - t0)
         resp = {"ok": True, "results": results}
         err = self.queue.failed(r.repo_id)
@@ -524,17 +515,18 @@ class Daemon:
                 model = (idx_dir / "model.txt").read_text().strip()
             except OSError:
                 model = None
-            repo_root = repoident.repo_root(root) or root
-            head = _git_line(repo_root, "rev-parse", "HEAD")
-            status_out = _git_line(repo_root, "status", "--porcelain",
-                                   "--untracked-files=no")
+            # root is the repo root when the caller had it resolved
+            head = usagelog.git_out(root, "rev-parse", "HEAD")
+            status_out = usagelog.git_out(root, "status", "--porcelain",
+                                          "--untracked-files=no")
             event = {
                 "v": usagelog.SCHEMA_VERSION, "type": "search", "ts": ts,
                 "session_id": session_id, "repo_id": r.repo_id,
                 "family_id": r.family_id,
                 "search_id": uuid.uuid4().hex,
                 "status": status,
-                "query": req.get("query"),
+                "query": usagelog.scrub_query(req["query"])
+                if isinstance(req.get("query"), str) else None,
                 "settings": {
                     "n_results": n_results,
                     "all_files": bool(req.get("all_files", False)),

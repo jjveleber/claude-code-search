@@ -275,3 +275,60 @@ def test_usagelog_is_stdlib_only():
          "print(bad)"],
         cwd=ROOT, capture_output=True, text=True)
     assert out.stdout.strip() == "[]", out.stderr
+
+
+# ---- review round ----------------------------------------------------------
+def test_short_write_leaves_no_partial_line(home, monkeypatch):
+    usagelog.append(_ev(1))
+    log = paths.usage_log_path()
+    before = log.read_bytes()
+    real = os.write
+
+    def half(fd, data):
+        return real(fd, data[:len(data) // 2])       # a full disk, say
+
+    monkeypatch.setattr(usagelog.os, "write", half)
+    assert usagelog.append(_ev(2, pad="z" * 500)) is False
+    monkeypatch.setattr(usagelog.os, "write", real)
+    assert log.read_bytes() == before
+    assert usagelog.append(_ev(3)) is True
+    events, skipped = usagelog.read_events()
+    assert [e["n"] for e in events] == [1, 3] and skipped == 0
+
+
+def test_failed_write_leaves_no_partial_line(home, monkeypatch):
+    usagelog.append(_ev(1))
+    log = paths.usage_log_path()
+    before = log.read_bytes()
+    real = os.write
+
+    def broken(fd, data):
+        real(fd, data[:10])
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(usagelog.os, "write", broken)
+    assert usagelog.append(_ev(2)) is False
+    monkeypatch.setattr(usagelog.os, "write", real)
+    assert log.read_bytes() == before
+
+
+def test_read_events_survives_a_deeply_nested_line(home):
+    usagelog.append(_ev(1))
+    with paths.usage_log_path().open("a") as f:
+        f.write("[" * 200000 + "\n")
+    usagelog.append(_ev(2))
+    events, skipped = usagelog.read_events()
+    assert [e["n"] for e in events] == [1, 2] and skipped == 1
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("daemon idle exit", "daemon idle exit"),
+    ("/Users/alice/x", "<abs>"),
+    ("where is ~/notes/todo.md used", "where is <abs> used"),
+    ("config in ../../other/repo  and ..", "config in <abs>  and <abs>"),
+    ("a/b/c.py path/with/slash", "a/b/c.py path/with/slash"),
+    ("x\t/etc/passwd\ny", "x\t<abs>\ny"),
+    ("", ""),
+])
+def test_scrub_query(query, expected):
+    assert usagelog.scrub_query(query) == expected

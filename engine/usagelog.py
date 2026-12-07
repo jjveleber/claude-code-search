@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,9 @@ NONBLOCK_WAIT_S = 0.2          # block=False gives up after this long
 NONBLOCK_RETRY_S = 0.01
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+# a query term that is a path outside the repo: absolute, home, or upward
+_OUTSIDE_TERM_RE = re.compile(r"(?<!\S)(?:/|~|\.\.)\S*")
 
 
 def _iso(dt: datetime) -> str:
@@ -59,6 +63,30 @@ def secure_dirs() -> None:
             pass
 
 
+def scrub_query(query: str) -> str:
+    """A search query as it is stored: every whitespace-separated term that
+    starts with "/", "~" or ".." is replaced by <abs>. The daemon applies it
+    to `query` and the hooks to the search segment `pattern`, so the two
+    still compare equal."""
+    return _OUTSIDE_TERM_RE.sub("<abs>", query)
+
+
+def git_out(root, *args, timeout=2):
+    """Stdout of a short git call made for capture, or None on failure or
+    timeout. Optional locks are off: without that, `git status` takes
+    .git/index.lock to refresh the index, a `git add` running at the same
+    moment fails, and a timeout kill can leave the lock file behind."""
+    import subprocess    # not at module level: hooks import this per tool call
+    try:
+        r = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), *args],
+            capture_output=True, text=True, timeout=timeout,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def build_info() -> dict:
     """Plugin version and short commit, for session_start and search events."""
     version = None
@@ -69,16 +97,7 @@ def build_info() -> dict:
             version = manifest["version"]
     except (OSError, ValueError, AttributeError):
         pass
-    commit = None
-    import subprocess    # not at module level: hooks import this per tool call
-    try:
-        r = subprocess.run(
-            ["git", "-C", str(PLUGIN_ROOT), "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=2)
-        if r.returncode == 0:
-            commit = r.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        pass
+    commit = git_out(PLUGIN_ROOT, "rev-parse", "--short", "HEAD") or None
     return {"version": version, "commit": commit}
 
 
@@ -142,10 +161,18 @@ def append(event: dict, block: bool = True) -> bool:
         fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.fchmod(fd, 0o600)   # installs from before v2 have 0644 files
-            os.write(fd, line)
+            size = os.fstat(fd).st_size
+            written = 0
+            try:
+                written = os.write(fd, line)
+            finally:
+                if written != len(line):
+                    # full disk, say: never leave part of a line behind, the
+                    # next append would continue on it and spoil two records
+                    os.ftruncate(fd, size)
+            return written == len(line)
         finally:
             os.close(fd)
-        return True
     except Exception:
         return False
     finally:
@@ -189,7 +216,7 @@ def read_events(days=None):
             for raw in f:
                 try:
                     ev = json.loads(raw)
-                except ValueError:
+                except (ValueError, RecursionError):
                     skipped += 1
                     continue
                 if not isinstance(ev, dict) or ev.get("v") != SCHEMA_VERSION \

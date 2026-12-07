@@ -48,7 +48,10 @@ def ensure_daemon() -> bool:
     log = open(paths.logs_dir() / "daemon.log", "a")
     env = dict(os.environ, PYTHONPATH=str(PLUGIN_ROOT))
     try:
+        # cwd: `-m` puts the working directory first on sys.path, and that
+        # must not be the user's project (it may have its own `engine`)
         subprocess.Popen([str(py), "-m", "engine.daemon"], env=env,
+                         cwd=str(PLUGIN_ROOT),
                          stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True)
     finally:
