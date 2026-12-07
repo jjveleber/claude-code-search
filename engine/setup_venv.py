@@ -2,6 +2,7 @@
 """Bootstrap the central venv. Stdlib only; runs under any python3."""
 import fcntl
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,48 @@ def _req_hash() -> str:
     return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
 
 
+# WSL2 exposes an AMD GPU through /dev/dxg, and only the ROCm build of torch
+# can use it. Everywhere else the stock build is right: MPS on macOS, CUDA or
+# CPU on Linux. The pin is the build verified with the pinned transformers
+# and sentence-transformers; raise it only after a real index and search.
+ROCM_TORCH = "torch==2.11.0+rocm7.2"
+ROCM_INDEX = "https://download.pytorch.org/whl/rocm7.2"
+
+
+def _rocm_usable() -> bool:
+    """True if the system ROCm install sees a GPU. setup never installs
+    ROCm itself (that needs sudo); see "GPU acceleration" in the README."""
+    try:
+        out = subprocess.run(
+            ["rocminfo"], capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HSA_ENABLE_DXG_DETECTION": "1"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "gfx" in out
+
+
+def _torch_build() -> str:
+    """Torch build this machine should get: "rocm" or "stock"."""
+    if os.path.exists("/dev/dxg") and _rocm_usable():
+        return "rocm"
+    return "stock"
+
+
+def _marker(build: str) -> str:
+    # A stock venv keeps the bare requirements hash, so venvs built before
+    # the torch build was recorded stay valid.
+    if build == "rocm":
+        return f"{_req_hash()} {ROCM_TORCH}"
+    return _req_hash()
+
+
+def _read_marker():
+    try:
+        return paths.venv_ok_path().read_text().strip()
+    except OSError:
+        return None
+
+
 def venv_ok() -> bool:
     # The marker alone is not enough: if the venv dir is deleted (to reclaim
     # the multi-GB torch install) or its interpreter is broken by an OS python
@@ -89,17 +132,23 @@ def venv_ok() -> bool:
     # while the daemon can't start — an unrecoverable loop. Require both.
     if not paths.venv_python().exists():
         return False
-    try:
-        return paths.venv_ok_path().read_text().strip() == _req_hash()
-    except OSError:
-        return False
+    # Either torch build is a working venv. This runs on every enable and
+    # session start, so it must not probe the GPU, and a machine that gains
+    # ROCm must not get a surprise multi-GB rebuild here: only an explicit
+    # 'code-search setup' (main) switches builds.
+    return _read_marker() in (_marker("stock"), _marker("rocm"))
 
 
 def main() -> int:
     paths.ensure_home()
     with open(paths.home() / "setup.lock", "a") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
-        if venv_ok():
+        build = _torch_build()
+        # A stock venv on a machine that can now use ROCm is rebuilt. A ROCm
+        # venv is never swapped back: it also runs on CPU, so a failed probe
+        # must not cost a multi-GB download.
+        if venv_ok() and (build == "stock"
+                          or _read_marker() == _marker("rocm")):
             print("venv already up to date")
             return 0
         vdir = paths.venv_dir()
@@ -130,13 +179,26 @@ def main() -> int:
         subprocess.run([py, "-m", "venv", str(vdir)], check=True)
         print("Installing dependencies (this downloads torch — several GB "
               "on first run) ...")
-        r = subprocess.run([str(vdir / "bin" / "pip"), "install", "-r",
-                            str(REQUIREMENTS)])
-        if r.returncode != 0:
+        pip = str(vdir / "bin" / "pip")
+        rc = 0
+        if build == "rocm":
+            # Before the requirements, so pip keeps this torch instead of
+            # resolving sentence-transformers' torch to the stock build.
+            print(f"AMD GPU with ROCm detected: installing {ROCM_TORCH} ...")
+            rc = subprocess.run([pip, "install", ROCM_TORCH,
+                                 "--index-url", ROCM_INDEX]).returncode
+        elif os.path.exists("/dev/dxg"):
+            print("AMD GPU acceleration on WSL2 needs ROCm (rocminfo found "
+                  "no GPU): installing the default torch build. See \"GPU "
+                  "acceleration\" in the README.")
+        if rc == 0:
+            rc = subprocess.run([pip, "install", "-r",
+                                 str(REQUIREMENTS)]).returncode
+        if rc != 0:
             print("pip install failed — venv left without venv.ok marker",
                   file=sys.stderr)
-            return r.returncode
-        paths.venv_ok_path().write_text(_req_hash())
+            return rc
+        paths.venv_ok_path().write_text(_marker(build))
         print("Setup complete.")
         return 0
 
