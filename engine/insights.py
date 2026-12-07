@@ -44,6 +44,7 @@ EARLY_SHARE = 0.5
 OVER_USE_MIN = 20         # scored searches
 OUTCOME_MIN = 10          # episodes with an edit
 REPLAY_CAP = 200          # replay queries per run
+ABS_MARK = "<abs>"        # capture put this in place of a path term
 REPLAY_TIMEOUT_S = 120.0
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -57,7 +58,7 @@ LABELS = ("good_use", "retrieval_failure", "over_use", "good_skip",
           "under_use", "unclear")
 UNCLEAR_REASONS = ("search_unavailable", "unopened_no_edit", "thrash_no_edit",
                    "thrash_created_file", "thrash_not_confirmed",
-                   "replay_unavailable", "many_calls")
+                   "replay_unavailable", "replay_excluded", "many_calls")
 OVER_USE_REASONS = ("named_file", "unopened")
 REVIEW_LABELS = ("retrieval_failure", "under_use", "over_use", "unclear")
 QUERY_STYLES = ("identifier", "natural-language")
@@ -136,6 +137,8 @@ _T = {
     "under_bound": "  Replay uses the current index, so this is an upper "
                    "bound.",
     "under_none": "Under-use: not evaluated (replay unavailable)",
+    "under_excluded": "  {n} episodes left out: a term was removed at "
+                      "capture, so they are not replayed.",
     "early_cause": "  mostly at session start: check the session-start "
                    "injection",
     "over": "Likely over-use: {v} of searches. {a} prompt named a file, {b} "
@@ -150,6 +153,7 @@ _T = {
     "replay_down": "replay: unavailable (daemon not running)",
     "replay_off": "replay: off (--no-replay)",
     "replay": "replay: {n} of {m} queries replayed",
+    "replay_excluded": ", {k} excluded (a term was removed at capture)",
     "unclear": "Unclear episodes: {n}. Review locally with: code-search "
                "insights --episodes",
     "versions": "versions: schema {schema}, tool {tool}, commit {commits}, "
@@ -181,6 +185,10 @@ WHY = {
     "replay_unavailable": "no search, several grep or glob calls with "
                           "changing terms, replay unavailable so under-use "
                           "could not be checked",
+    "replay_excluded": "no search, several grep or glob calls with "
+                       "changing terms, a term was removed from one call "
+                       "at capture so it is not replayed, and no other "
+                       "call returned the edited file",
     "many_calls": "no search, more than 2 locating calls before the first "
                   "edit, no thrash",
 }
@@ -524,7 +532,19 @@ class Replay:
         self.cap = cap
         self.requested = 0
         self.replayed = 0
+        self.excluded = 0
         self._cache = {}
+        self._excluded = set()
+
+    def excludes(self, repo_id, query) -> bool:
+        """True for stored text that holds the `<abs>` mark: a term was
+        replaced at capture (spec 2.6), so it is not the text that ran and
+        is never replayed. Counted once per distinct text."""
+        if ABS_MARK not in query:
+            return False
+        self._excluded.add((repo_id, query))
+        self.excluded = len(self._excluded)
+        return True
 
     def __call__(self, repo_id, query, use_bm25):
         key = (repo_id, query, use_bm25)
@@ -745,8 +765,11 @@ def _confirm_under_use(ep, replay):
     """Rule 6: replay the thrash patterns as queries with default settings.
     under_use when one returns the edited file."""
     edit = ep["first_edit"]
-    unavailable = False
+    unavailable = excluded = False
     for pattern in ep["thrash_patterns"]:
+        if replay.excludes(edit["repo_id"], pattern):
+            excluded = True
+            continue
         res = replay(edit["repo_id"], pattern, False)
         if res is None:
             unavailable = True
@@ -755,7 +778,7 @@ def _confirm_under_use(ep, replay):
             return
     ep["label"] = "unclear"
     ep["reason"] = "replay_unavailable" if unavailable \
-        else "thrash_not_confirmed"
+        else "replay_excluded" if excluded else "thrash_not_confirmed"
 
 
 def _edit_first(task) -> bool:
@@ -874,7 +897,8 @@ _KEYS = frozenset((
     "min_samples", "measures", "name", "value", "n", "low", "high", "min",
     "max", "verdict", "concentrates", "findings", "id", "values", "label",
     "likely_cause_id", "capture_check", "status", "replay", "available",
-    "replayed", "requested", "disabled", "versions", "schema",
+    "replayed", "requested", "excluded", "disabled", "versions",
+    "schema",
     "build_version", "build_commits", "protocols",
     "identifier_n", "natural_language_n", "identifier_miss_rate",
     "natural_language_miss_rate", "bm25_replayed", "bm25_returned",
@@ -928,6 +952,8 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
     bm25_replayed = bm25_returned = 0
     for s, target in sorted(resolved, key=lambda x: x[0]["rec"]["_t"],
                             reverse=True):
+        if replay.excludes(s["rec"]["repo_id"], s["rec"]["query"]):
+            continue
         res = replay(s["rec"]["repo_id"], s["rec"]["query"], True)
         if res is not None:
             bm25_replayed += 1
@@ -983,12 +1009,18 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
                                     "rank": TOP_IGNORED_RANK},
                          "likely_cause_id": "ranking"})
     # under-use: not computable when a thrash episode could not be replayed
+    # episodes whose replay was excluded (`<abs>` pattern, none of the other
+    # patterns confirmed) leave the denominator and are counted
     computable = reasons["replay_unavailable"] == 0
     under = [ep for ep in judged_eps if ep["label"] == "under_use"]
+    under_excluded = sum(ep["label"] == "unclear"
+                         and ep["reason"] == "replay_excluded"
+                         for ep in judged_eps)
+    under_n = n_e - under_excluded
     if not computable:
         findings.append({"id": "under_use", "values": {"evaluated": False},
                          "likely_cause_id": None})
-    elif n_e >= UNDER_USE_MIN:
+    elif under_n >= UNDER_USE_MIN:
         session_tools = {}
         for e in tools:
             session_tools.setdefault(e["session_id"], []).append(e)
@@ -999,7 +1031,8 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
         findings.append({
             "id": "under_use",
             "values": {
-                "evaluated": True, "rate": _ratio(len(under), n_e), "n": n_e,
+                "evaluated": True, "rate": _ratio(len(under), under_n),
+                "n": under_n, "excluded": under_excluded,
                 "under_use_episodes": len(under),
                 "median_calls_without_search": _median(
                     [ep["calls_to_first_edit"] for ep in judged_eps
@@ -1098,6 +1131,7 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
         "replay": {"available": replay.fn is not None,
                    "replayed": replay.replayed,
                    "requested": replay.requested,
+                   "excluded": replay.excluded,
                    "disabled": bool(replay_off)},
         "versions": {
             "schema": 2,
@@ -1206,6 +1240,8 @@ def render_text(report) -> str:
             if v["early_share"] is not None:
                 body.append(_T["under_early"].format(v=_pct(v["early_share"])))
             body.append(_T["under_bound"])
+            if v["excluded"]:
+                body.append(_T["under_excluded"].format(n=_num(v["excluded"])))
         elif f["id"] == "over_use":
             body.append(_T["over"].format(
                 v=_pct(v["rate"]), a=_pct(v["named_file_rate"]),
@@ -1241,8 +1277,11 @@ def render_text(report) -> str:
     elif not replay["available"]:
         out.append(_T["replay_down"])
     else:
-        out.append(_T["replay"].format(n=replay["replayed"],
-                                       m=replay["requested"]))
+        line = _T["replay"].format(n=replay["replayed"],
+                                   m=replay["requested"])
+        if replay["excluded"]:
+            line += _T["replay_excluded"].format(k=_num(replay["excluded"]))
+        out.append(line)
     if counts["labels"].get("unclear"):
         out.append(_T["unclear"].format(n=_num(counts["labels"]["unclear"])))
     ver = report["versions"]

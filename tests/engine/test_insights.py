@@ -753,7 +753,8 @@ def test_replay_unavailable_means_under_use_is_not_evaluated():
     assert "Under-use: not evaluated (replay unavailable)" in text
     assert "replay: unavailable (daemon not running)" in text
     assert rep["replay"] == {"available": False, "replayed": 0,
-                             "requested": 0, "disabled": False}
+                             "requested": 0, "excluded": 0,
+                             "disabled": False}
     text = insights.render_text(report(thrash(), replay_off=True))
     assert "replay: off (--no-replay)" in text
 
@@ -765,6 +766,64 @@ def test_replay_cap_limits_the_queries_sent():
     assert len(calls) == 2 and (replay.requested, replay.replayed) == (2, 2)
     assert (ep["label"], ep["reason"]) == ("unclear", "replay_unavailable")
 
+
+
+def test_text_with_abs_mark_is_never_replayed():
+    """Capture replaced a term with `<abs>` (spec 2.6), so the stored text
+    is not what ran: it is never sent to replay, and it is counted."""
+    # another pattern still confirms the episode
+    replay = insights.Replay(finds("target.py"))
+    ep = one(thrash(patterns=("alpha", "<abs>", "gamma")), replay)
+    assert ep["label"] == "under_use"
+    assert replay.fn.calls == [(REPO, "alpha", False), (REPO, "gamma", False)]
+    assert (replay.requested, replay.replayed, replay.excluded) == (2, 2, 1)
+    # no other pattern confirms: unclear, with a reason of its own
+    replay = insights.Replay(finds("somewhere_else.py"))
+    ep = one(thrash(patterns=("alpha", "x <abs>", "gamma")), replay)
+    assert (ep["label"], ep["reason"]) == ("unclear", "replay_excluded")
+    assert all("<abs>" not in q for _r, q, _b in replay.fn.calls)
+    # replay down wins over excluded: the measure is not evaluated
+    ep = one(thrash(patterns=("alpha", "<abs>", "gamma")))
+    assert (ep["label"], ep["reason"]) == ("unclear", "replay_unavailable")
+
+
+def test_excluded_episodes_leave_the_under_use_denominator():
+    def one_ep(log, at, i):
+        log.grep(at + 5, "alpha")
+        log.glob(at + 6, "<abs>" if i < 2 else "beta")
+        log.grep(at + 7, "gamma")
+        log.edit(at + 20, "target.py")
+
+    def replay(repo_id, query, use_bm25):
+        assert "<abs>" not in query
+        return [{"path": "target.py" if query == "beta" else "no.py",
+                 "returned": True}]
+    rep = report(many(22, one_ep), replay)
+    assert rep["counts"]["unclear_reasons"]["replay_excluded"] == 2
+    f = finding(rep, "under_use")
+    assert f["values"]["evaluated"] is True
+    assert (f["values"]["n"], f["values"]["excluded"],
+            f["values"]["under_use_episodes"], f["values"]["rate"]) == (
+        20, 2, 20, 1.0)
+    assert rep["replay"]["excluded"] == 1
+    text = insights.render_text(rep)
+    assert "  2 episodes left out: a term was removed at capture, so they " \
+           "are not replayed." in text
+    assert ", 1 excluded (a term was removed at capture)" in text
+    # 21 episodes with 2 excluded is below the threshold of 20
+    assert finding(report(many(21, one_ep), replay), "under_use") is None
+
+
+def test_missed_search_with_abs_mark_is_not_replayed_with_bm25():
+    log = Log()
+    log.prompt(0, "A")
+    log.search(10, "find <abs> thing", A)
+    log.grep(20, "thing")
+    log.edit(30, "elsewhere.py")
+    calls = []
+    rep = report(log, lambda *a: calls.append(a) or [])
+    assert rep["counts"]["labels"]["retrieval_failure"] == 1
+    assert calls == [] and rep["replay"]["excluded"] == 1
 
 # ---- sessions and versions --------------------------------------------------------
 def test_two_session_starts_are_one_session_and_protocol_is_the_latest_earlier():
@@ -821,6 +880,7 @@ def test_measures_match_hand_computed_values():
             "search_unavailable": 1, "unopened_no_edit": 1,
             "thrash_no_edit": 0, "thrash_created_file": 0,
             "thrash_not_confirmed": 0, "replay_unavailable": 0,
+            "replay_excluded": 0,
             "many_calls": 0}}
     got = {m["name"]: (m["value"], m["n"]) for m in rep["health"]["measures"]}
     assert got == {"hit_rate": (0.5, 4), "top_result_hit_rate": (0.25, 4),
@@ -868,7 +928,8 @@ def test_finding_miss_rate_by_query_style_and_its_threshold():
     assert f["likely_cause_id"] == "bm25"
     # ten missed searches, one distinct query: asked once
     assert rep["replay"] == {"available": True, "replayed": 1,
-                             "requested": 1, "disabled": False}
+                             "requested": 1, "excluded": 0,
+                             "disabled": False}
     text = insights.render_text(rep)
     assert "Identifier queries: 50% miss rate (n=20)" in text
     assert "  vs natural-language queries: 0% (n=20)" in text
@@ -943,7 +1004,8 @@ def test_finding_under_use_threshold_and_text():
     rep = report(many(20, one_ep), replay)
     f = finding(rep, "under_use")
     assert f["values"] == {
-        "evaluated": True, "rate": 0.25, "n": 20, "under_use_episodes": 5,
+        "evaluated": True, "rate": 0.25, "n": 20, "excluded": 0,
+        "under_use_episodes": 5,
         "median_calls_without_search": 3, "median_calls_with_search": 1,
         "early_share": 0.2}
     assert f["likely_cause_id"] == "protocol"

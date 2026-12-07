@@ -661,7 +661,7 @@ locating phase that are Grep, Glob, or Bash with a grep or find segment, with at
 | 4 | `unclear` (reason `unopened_no_edit`) | Has a scored search, none of the above. |
 | 5 | `good_skip` | No scored search, and (episode `named_file` is true or the locating phase has at most `GOOD_SKIP_MAX` locating calls). |
 | 6 | `under_use` | No scored search, thrash, the first edit exists at path `F` with `created` not true, and **replay confirms**: replaying at least one thrash pattern as a query with default settings returns `F` among the returned candidates. |
-| 7 | `unclear` | No scored search, anything else. Reason: `thrash_no_edit`, `thrash_created_file`, `thrash_not_confirmed`, `replay_unavailable`, or `many_calls`. |
+| 7 | `unclear` | No scored search, anything else. Reason: `thrash_no_edit`, `thrash_created_file`, `thrash_not_confirmed`, `replay_unavailable`, `replay_excluded` (4.3), or `many_calls`. |
 
 - **Skip**: an episode with labels 5, 6 or 7.
 - `over_use` is a likelihood. Reports word it as "likely over-use".
@@ -677,7 +677,7 @@ locating phase that are Grep, Glob, or Bash with a grep or find segment, with at
 | top-result hit rate | scored searches with `hit_rank == 1` / `N_s` |
 | miss rate | scored searches with outcome `miss` / `N_s` |
 | skip rate | skip episodes / `N_e` |
-| under-use rate | `under_use` episodes / `N_e`. Not computed when any thrash episode could not be replayed. |
+| under-use rate | `under_use` episodes / (`N_e` minus the `replay_excluded` episodes, 4.3). Not computed when any thrash episode could not be replayed (`replay_unavailable`). |
 | over-use rate | scored searches inside `over_use` episodes / `N_s` |
 
 ### 2.9 What is decided at capture time
@@ -806,6 +806,24 @@ the registry: `reg["repos"][family_id]["worktrees"][repo_id]["path"]`. Replay is
 capped at 200 queries per run, most recent first; thrash episodes are replayed before
 BM25-finding queries.
 
+**Text that holds `<abs>` is never replayed.** A stored search `query` or thrash pattern
+that contains `<abs>` had a term replaced at capture time (2.6), so it is not the text that
+ran. Same rule as 5.2 step 4:
+
+- BM25 finding: a missed search whose `query` contains `<abs>` is skipped. It is not sent
+  and does not count as replayed.
+- `under_use` rule: a thrash pattern that contains `<abs>` is skipped; the other patterns
+  of the episode are still replayed. If one of them returns `F`, the episode is `under_use`.
+  If none does and no replay was unavailable, the episode is `unclear` with reason
+  `replay_excluded` (not `thrash_not_confirmed`: the skipped pattern might have confirmed it).
+- `replay_excluded` episodes leave the denominator of the under-use rate, and the 20-episode
+  threshold applies to what is left. They do **not** make the rate "not evaluated": one such
+  episode in the window would otherwise switch the measure off for 30 days. The finding
+  prints the count (`N episodes left out: a term was removed at capture, so they are not
+  replayed.`, JSON `values.excluded`).
+- The replay line adds `, K excluded (a term was removed at capture)` when K > 0, where K is
+  the number of distinct stored texts skipped (JSON `replay.excluded`).
+
 ### 4.4 Default output contract
 
 The default report (text and `--json`) contains **no query text, no file paths, no repo
@@ -881,7 +899,7 @@ Unclear episodes: 11. Review locally with: code-search insights --episodes
 `--json` keys: `window {first, last, days}`, `counts {sessions, searches, searches_attributed, scored_searches, episodes, search_unavailable_episodes, tool_events, skipped_lines}`,
 `health {provisional, in_range, judged, measures: [{name, value, n, low, high, min, max, verdict, concentrates: [label]}]}`,
 `findings: [{id, values: {...numbers and labels...}, likely_cause_id}]`,
-`capture_check {status}`, `replay {available, replayed, requested}`,
+`capture_check {status}`, `replay {available, replayed, requested, excluded}`,
 `versions {schema, build_version, build_commits: [hex], protocols: [8 hex]}`.
 All values are numbers, booleans, null, or labels from the closed vocabularies.
 

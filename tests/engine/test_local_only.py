@@ -507,7 +507,9 @@ def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
         return sorted((str(p.relative_to(home)), p.stat().st_size)
                       for p in home.rglob("*") if p.is_file())
     before = tree()
-    r = subprocess.run([str(ROOT / "bin" / "code-search"), *argv], cwd=repo,
+    # not bin/code-search: the launcher sets PYTHONPATH itself, which would
+    # leave the tripwire out of the process
+    r = subprocess.run([sys.executable, "-m", "engine.cli", *argv], cwd=repo,
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert r.stderr == ""
