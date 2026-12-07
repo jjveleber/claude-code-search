@@ -137,7 +137,11 @@ Phase A: land and harden
 - [ ] 4. Local-only guarantee (parallel with 5, 6, 7)
 - [ ] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel)
 - [ ] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel)
-- [ ] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel)
+- [x] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel).
+  PR #47 fixes #28 (review added: directory moved out of the repo was dropped on inotify,
+  symlink resolved to its target). Closed after verifying on `main`: #38, #40, #33, #35,
+  #30, #36, #37, #32 (#29 was already closed). PR #24 shows merged. Deleted the four
+  merged branches. #31 and #19 left open. #21 was already closed.
 - [ ] 7b. One-off cleanup of this machine's ten other v1 installs (after 6)
 
 Phase B: learning
