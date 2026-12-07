@@ -808,9 +808,10 @@ def test_excluded_episodes_leave_the_under_use_denominator():
         20, 2, 20, 1.0)
     assert rep["replay"]["excluded"] == 1
     text = insights.render_text(rep)
-    assert "  2 episodes left out: a term was removed at capture, so they " \
-           "are not replayed." in text
-    assert ", 1 excluded (a term was removed at capture)" in text
+    assert ("  2 episodes left out: one of their calls cannot be replayed "
+            "as stored (a term was\n    removed at capture, or it is empty "
+            "or too long).") in text
+    assert ", 1 excluded (not replayable as stored)" in text
     # 21 episodes with 2 excluded is below the threshold of 20
     assert finding(report(many(21, one_ep), replay), "under_use") is None
 
@@ -1310,6 +1311,7 @@ def test_replay_says_why_it_returned_nothing():
     assert replay("r", "gone", False) is None and replay.last == "repo_gone"
     assert replay("r", "bad", False) is None and replay.last == "unavailable"
     assert replay("r", "none", False) is None and replay.last == "unavailable"
+    assert replay("r", "none2", False) is None
     assert replay("r", "more", False) is None and replay.last == "cap"
     assert replay("r", "gone", False) is None and replay.last == "repo_gone"
     assert (replay.requested, replay.replayed, replay.capped) == (4, 1, 1)
@@ -1472,3 +1474,78 @@ def test_hex_strings_pass_only_as_short_commits_and_protocols():
                            "protocols": ["0123abcd", "001d0eb"]}) == {
         "status": "other", "build_commits": ["other", "001d0eb"],
         "protocols": ["0123abcd", "other"]}
+
+# ---- second review round ------------------------------------------------------
+def test_repo_gone_items_are_not_counted_as_requested():
+    """Nothing is sent for a repo that is gone: it is not in the replay
+    line and does not use the budget."""
+    replay = insights.Replay(lambda rid, q, b: insights.REPO_GONE
+                             if rid == "gone" else [], cap=3)
+    for i in range(5):
+        assert replay("gone", "q%d" % i, False) is None
+        assert replay.last == "repo_gone"
+    assert (replay.requested, replay.replayed, replay.capped) == (0, 0, 0)
+    for i in range(3):
+        assert replay("here", "q%d" % i, False) == []
+    assert (replay.requested, replay.replayed, replay.capped) == (3, 3, 0)
+
+    def one_ep(log, at, i):
+        log.grep(at + 5, "alpha%d" % i)
+        log.glob(at + 6, "beta%d" % i)
+        log.grep(at + 7, "gamma%d" % i)
+        log.edit(at + 20, "target.py")
+    rep = report(many(4, one_ep), lambda rid, q, b: insights.REPO_GONE)
+    assert (rep["replay"]["requested"], rep["replay"]["replayed"]) == (0, 0)
+    assert "replay: 0 of 0 queries replayed" in insights.render_text(rep)
+
+
+@pytest.mark.parametrize("text", ["", "x" * 4097], ids=["empty", "long"])
+def test_empty_or_too_long_text_is_never_sent(text):
+    """`grep "" file` is stored as an empty pattern and the daemon takes at
+    most 4096 characters: such a text is left out like an excluded one."""
+    def one_ep(log, at, i):
+        log.grep(at + 5, "alpha")
+        log.glob(at + 6, text if i < 2 else "beta")
+        log.grep(at + 7, "gamma")
+        log.edit(at + 20, "target.py")
+    sent = []
+
+    def replay(repo_id, query, use_bm25):
+        sent.append(query)
+        return [{"path": "target.py" if query == "beta" else "no.py",
+                 "returned": True}]
+    rep = report(many(22, one_ep), replay)
+    assert text not in sent and set(sent) == {"alpha", "beta", "gamma"}
+    assert rep["counts"]["unclear_reasons"]["replay_excluded"] == 2
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    f = finding(rep, "under_use")
+    assert f["values"]["evaluated"] is True
+    assert (f["values"]["n"], f["values"]["excluded"]) == (20, 2)
+    assert rep["replay"]["excluded"] == 1
+    assert "not evaluated" not in insights.render_text(rep)
+    assert insights.Replay(lambda *a: [])("r", "x" * 4096, False) == []
+
+
+def test_a_refused_text_is_a_skip_not_an_unavailable_daemon():
+    def one_ep(log, at, i):
+        log.grep(at + 5, "refused" if i < 2 else "alpha")
+        log.glob(at + 6, "beta")
+        log.grep(at + 7, "gamma")
+        log.edit(at + 20, "target.py")
+
+    def replay(repo_id, query, use_bm25):
+        if query == "refused":
+            return insights.SKIPPED
+        return [{"path": "target.py" if i_confirm(query) else "no.py",
+                 "returned": True}]
+
+    def i_confirm(query):
+        return query == "alpha"
+    rep = report(many(22, one_ep), replay)
+    assert rep["counts"]["unclear_reasons"]["replay_excluded"] == 2
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    f = finding(rep, "under_use")
+    assert f["values"]["evaluated"] is True
+    assert (f["values"]["n"], f["values"]["excluded"],
+            f["values"]["under_use_episodes"]) == (20, 2, 20)
+    assert rep["replay"]["excluded"] == 1

@@ -233,7 +233,7 @@ def test_canary_text_and_json_without_replay(home, capsys, monkeypatch):
     assert "code-search insights: %s to %s, 1 sessions, 52 searches, " \
            "58 episodes" % (FIRST_DAY, LAST_DAY) in out
     assert "Window: the last 30 days, rolling. Dates are UTC." in out
-    assert "Working as expected: 3 of 3 measures in range" in out
+    assert "Provisional ranges: 3 of 3 measures inside" in out
     assert "Identifier queries: 50% miss rate (n=24)" in out
     assert "Misses concentrate in: prod (100%), yaml (100%)" in out
     assert "Top result ignored, rank 3 or lower opened instead" in out

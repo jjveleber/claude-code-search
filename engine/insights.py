@@ -54,6 +54,8 @@ REPLAY_WARM_POLL_S = 2.0
 # What a replay callable may return in place of a candidate list. None
 # means the daemon gave no usable answer.
 REPO_GONE = "repo_gone"   # no enabled, indexed worktree of the family is left
+SKIPPED = "skipped"       # the daemon refused the text as a bad request
+REPLAY_MAX_TEXT = 4096    # longest query the daemon's replay command takes
 TIMEOUT = "timeout"       # the request timed out: no more are sent
 WARMING = "warming"       # the daemon was still warming after the wait
 
@@ -84,7 +86,8 @@ CONFIG_LANGS = ("unknown", "yaml", "toml", "json", "ini", "config")
 MEASURES = ("hit_rate", "top_result_hit_rate", "miss_rate", "skip_rate")
 JUDGED = MEASURES[:3]
 VERDICTS = ("ok", "borderline", "OUT OF RANGE (low)", "OUT OF RANGE (high)",
-            "not enough data", "no_verdict")
+            "outside_provisional", "not enough data", "no_verdict")
+VERDICT_TEXT = {"outside_provisional": "outside provisional range"}
 CAPTURE_STATUS = ("ok", "no data", "hooks not delivering",
                   "searches unattributed")
 FINDING_IDS = ("miss_by_style", "miss_concentration", "top_ignored",
@@ -131,9 +134,9 @@ _T = {
                     "the registry.",
     "health": "Health check",
     "health_prov": "Health check (expected ranges are provisional: they "
-                   "come from a small\n  benchmark, not from real use, so "
-                   "no verdict goes beyond borderline)",
+                   "come from a small\n  benchmark, not from real use)",
     "working": "Working as expected: {x} of {y} measures in range",
+    "working_prov": "Provisional ranges: {x} of {y} measures inside",
     "not_enough": "Not enough data yet: {n} scored searches, {need} needed",
     "at_least": "expected at least {v}",
     "at_most": "expected at most {v}",
@@ -161,8 +164,9 @@ _T = {
     "under_bound": "  Replay uses the current index, so this is an upper "
                    "bound.",
     "under_none": "Under-use: not evaluated (replay unavailable)",
-    "under_excluded": "  {n} episodes left out: a term was removed at "
-                      "capture, so they are not replayed.",
+    "under_excluded": "  {n} episodes left out: one of their calls cannot "
+                      "be replayed as stored (a term was\n    removed at "
+                      "capture, or it is empty or too long).",
     "under_cap": "  {n} episodes left out: the replay limit was reached "
                  "before them.",
     "under_gone": "  {n} episodes left out: their repo is no longer enabled "
@@ -181,7 +185,7 @@ _T = {
     "replay_down": "replay: unavailable (daemon not running)",
     "replay_off": "replay: off (--no-replay)",
     "replay": "replay: {n} of {m} queries replayed",
-    "replay_excluded": ", {k} excluded (a term was removed at capture)",
+    "replay_excluded": ", {k} excluded (not replayable as stored)",
     "replay_capped": ", {k} not sent (replay limit reached)",
     "replay_timeout": "replay: stopped after a request timed out; the rest "
                       "were not sent",
@@ -221,9 +225,10 @@ WHY = {
                           "changing terms, replay unavailable so under-use "
                           "could not be checked",
     "replay_excluded": "no search, several grep or glob calls with "
-                       "changing terms, a term was removed from one call "
-                       "at capture so it is not replayed, and no other "
-                       "call returned the edited file",
+                       "changing terms, one of them cannot be replayed as "
+                       "stored (a term was removed at capture, or it is "
+                       "empty or too long), and no other call returned the "
+                       "edited file",
     "replay_cap": "no search, several grep or glob calls with changing "
                   "terms, the replay limit was reached before under-use "
                   "could be checked",
@@ -246,6 +251,7 @@ def _words(*texts):
 # Every word the default text report can contain (spec 4.4, vocabulary test).
 ALLOWED_WORDS = frozenset(_words(
     *_T.values(), *CAUSES.values(), *MEASURE_NAMES.values(),
+    *VERDICT_TEXT.values(),
     *CAPTURE_TEXT.values(), *_VOCAB))
 
 _COMMIT_RE = re.compile(r"[0-9a-f]{7,12}")
@@ -575,7 +581,8 @@ class Replay:
     """Wraps the replay callable `(repo_id, query, use_bm25) -> list of
     candidate dicts, or None when unavailable` with the limits of one run
     and the counts the report prints. With no callable every replay is
-    unavailable. The callable may also return REPO_GONE, TIMEOUT or WARMING.
+    unavailable. The callable may also return REPO_GONE, SKIPPED, TIMEOUT or
+    WARMING.
 
     Limits: `cap` requests for each `kind` of replay ("thrash" for the
     under-use rule, "bm25" for the BM25 finding), so one cannot starve the
@@ -584,7 +591,11 @@ class Replay:
 
     After a call that returned None, `last` says why: "unavailable" (no
     daemon, no usable answer, timeout, warming), "cap" (the cap or the
-    deadline was reached, the request was not sent) or "repo_gone"."""
+    deadline was reached, the request was not sent), "repo_gone", or
+    "excluded" (the daemon refused the text: SKIPPED).
+
+    `requested` counts what was sent: an item whose repo is gone was never
+    sent, so it is not counted and does not use the budget."""
 
     def __init__(self, fn=None, cap=REPLAY_CAP, deadline_s=REPLAY_DEADLINE_S,
                  clock=time.monotonic):
@@ -605,10 +616,12 @@ class Replay:
         self._excluded = set()
 
     def excludes(self, repo_id, query) -> bool:
-        """True for stored text that holds the `<abs>` mark: a term was
-        replaced at capture (spec 2.6), so it is not the text that ran and
-        is never replayed. Counted once per distinct text."""
-        if ABS_MARK not in query:
+        """True for stored text that is never replayed: it holds the
+        `<abs>` mark (a term was replaced at capture, spec 2.6, so it is
+        not the text that ran), or it is empty or longer than the daemon
+        takes (`grep "" file` is stored as an empty pattern). Counted once
+        per distinct text."""
+        if ABS_MARK not in query and 0 < len(query) <= REPLAY_MAX_TEXT:
             return False
         self._excluded.add((repo_id, query))
         self.excluded = len(self._excluded)
@@ -644,6 +657,12 @@ class Replay:
             self.replayed += 1
         elif isinstance(res, str) and res == REPO_GONE:
             res, why = None, "repo_gone"
+            self.requested -= 1          # nothing was sent for it
+            self._sent[kind] -= 1
+        elif isinstance(res, str) and res == SKIPPED:
+            res, why = None, "excluded"
+            self._excluded.add((repo_id, query))
+            self.excluded = len(self._excluded)
         elif isinstance(res, str) and res in (TIMEOUT, WARMING):
             self.stopped, res = res, None
         else:
@@ -976,7 +995,8 @@ def _bound(v):
 def _verdict(k, n, lo, hi, min_samples, provisional=False):
     """(value, low, high, verdict) of one judged measure. With no bound
     there is nothing to judge against: never "ok". A provisional range
-    never gives more than "borderline"."""
+    never says OUT OF RANGE: a value outside it is "outside_provisional",
+    a verdict of its own that is never counted as in range."""
     if n < min_samples or n == 0:
         return None, None, None, "not enough data"
     p = k / n
@@ -986,7 +1006,7 @@ def _verdict(k, n, lo, hi, min_samples, provisional=False):
     elif (lo is None or p >= lo) and (hi is None or p <= hi):
         verdict = "ok"
     elif provisional:
-        verdict = "borderline"
+        verdict = "outside_provisional"
     elif lo is not None and high < lo:
         verdict = "OUT OF RANGE (low)"
     elif hi is not None and low > hi:
@@ -1282,8 +1302,7 @@ def build_report(events, ranges, replay=None, skipped=0, days=None,
             "unregistered_events": unregistered,
             "labels": labels, "unclear_reasons": reasons},
         "health": {"provisional": provisional,
-                   "in_range": sum(m["verdict"] in ("ok", "borderline")
-                                   for m in judged),
+                   "in_range": sum(m["verdict"] == "ok" for m in judged),
                    "judged": len(judged), "min_samples": min_samples,
                    "measures": measures},
         "findings": findings,
@@ -1347,8 +1366,9 @@ def render_text(report) -> str:
     out.append("")
     out.append(_T["health_prov" if health["provisional"] else "health"])
     if health["judged"]:
-        out.append(_T["working"].format(x=health["in_range"],
-                                        y=health["judged"]))
+        out.append(_T["working_prov" if health["provisional"]
+                      else "working"].format(x=health["in_range"],
+                                             y=health["judged"]))
     else:
         out.append(_T["not_enough"].format(
             n=_num(counts["scored_searches"]), need=health["min_samples"]))
@@ -1371,8 +1391,9 @@ def render_text(report) -> str:
             expected = _T["at_least"].format(v=_pct(m["min"]))
         else:
             expected = _T["at_most"].format(v=_pct(m["max"]))
-        out.append("  %-21s %4s   %-22s  %s" % (name, _pct(m["value"]),
-                                                expected, m["verdict"]))
+        out.append("  %-21s %4s   %-22s  %s" % (
+            name, _pct(m["value"]), expected,
+            VERDICT_TEXT.get(m["verdict"], m["verdict"])))
         if m["concentrates"]:
             out.append(_T["concentrate_under"].format(
                 cats=", ".join(m["concentrates"])))
@@ -1658,6 +1679,8 @@ def _daemon_replay(family_of=None, sleep=time.sleep, clock=time.monotonic):
             if resp.get("error") == "not enabled" \
                     or resp.get("status") == "empty":
                 continue                  # try another worktree of the family
+            if resp.get("error") == "bad request":
+                return SKIPPED            # the text, not the daemon
             return None
         return REPO_GONE
     return replay
