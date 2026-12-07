@@ -1201,3 +1201,34 @@ def test_search_status_does_not_touch_the_git_index(monkeypatch, tmp_path):
     _search_records(d)
     d.queue.stop()
     assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("words", [
+    ["how", "/api/users", "route", "works"],
+    ["~/.config", "loader"],
+    ["two words /home/alice/x", "../up"],
+    ["--", "--flag=/abs", "q"],
+])
+def test_stored_query_equals_the_hook_search_pattern(monkeypatch, tmp_path,
+                                                     words):
+    """The join between a search record and the Bash event of the same
+    command is on text: the daemon's `query` and the hook's segment `pattern`
+    must be the same string, also when a term was replaced by <abs>."""
+    import argparse
+    import shlex
+    from engine import capture
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    # the query as the CLI builds it from its arguments
+    p = argparse.ArgumentParser()
+    p.add_argument("query", nargs="+")
+    p.add_argument("--top", type=int, default=5)
+    query = " ".join(p.parse_args(words).query)
+    assert d.cmd_search({"repo": str(repo), "query": query})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    command = "code-search search " + " ".join(shlex.quote(w) for w in words)
+    kind, (seg,) = capture.bash_segments(command, str(repo), str(repo))
+    assert kind == "search"
+    assert seg["pattern"] == rec["query"]
+    if any(w.startswith(("/", "~", "..")) for w in " ".join(words).split()):
+        assert "<abs>" in rec["query"]

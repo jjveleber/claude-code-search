@@ -2,7 +2,10 @@
 # Launcher: stdlib CLI runs under any python3; only the daemon needs the venv.
 set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+# The user's own PYTHONPATH is not passed on: an empty or relative entry in
+# it would put the working directory (their project) on sys.path. This side
+# is stdlib-only and needs nothing from it.
+export PYTHONPATH="$PLUGIN_ROOT"
 # Not `python3 -m engine.cli`: that puts the working directory (the user's
 # project) first on sys.path, and a project's own `engine` package or
 # `json.py` would be imported in place of ours. `-c` puts "" there, which the

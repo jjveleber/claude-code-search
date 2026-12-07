@@ -590,7 +590,9 @@ def test_cli_never_imports_from_the_project_directory(tmp_path):
                    repo / "argparse.py"):
         shadow.write_text(f"open({str(marker)!r}, 'w').close()\n")
     registry.enable(repo)
-    env = dict(os.environ, CODE_SEARCH_HOME=str(tmp_path / "csh"))
+    # a relative entry in the user's own PYTHONPATH must not help either
+    env = dict(os.environ, CODE_SEARCH_HOME=str(tmp_path / "csh"),
+               PYTHONPATH=".:")
     out = subprocess.run([str(root / "bin" / "code-search"), "status"],
                          cwd=repo, env=env, capture_output=True, text=True)
     assert not marker.exists(), "project code was imported by the CLI"
