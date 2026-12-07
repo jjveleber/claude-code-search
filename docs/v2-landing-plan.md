@@ -195,7 +195,15 @@ Phase B: learning
   is an upper bound (replay runs on today's index). Three review rounds, all findings fixed.
   Open: with binding (non-provisional) ranges the summary still says "Working as expected:
   X of Y" when X is below Y.
-- [ ] 11. Replay tuning
+- [x] 11. Replay tuning. PR #55: `code-search tune` (proposes only), `--apply`, `--reset`.
+  Tunes BM25 on or off and the fusion weight (0.5, 1.0, 2.0); result count not evaluated.
+  1005 tests, CI green on both OSes. Evidence rule after review: at least 50 queries from at
+  least 20 sessions, all made under the current settings, no session above 40 percent, MRR
+  gain at least 0.03, session bootstrap adjusted for the number of settings, gain holds
+  without the largest session. False proposals under noise: about 2.5 percent (up to about
+  5 percent when a few sessions dominate); small real gains usually read "not enough
+  evidence". Defaults are exactly neutral (byte-identical results to before). Note: a repo
+  enabled with `--bm25` now searches with BM25 by default.
 
 Phase C: release
 - [ ] 12. Prepare v2.0.0, hand to the user for sign-off
