@@ -129,8 +129,11 @@ Phase A: land and harden
   (confirms step 6); first index of this repo took 167 s on CPU. The v1 `.venv` still has
   working `torch 2.11.0+rocm7.2` on the RX 7900 XT. Migration edits `.gitignore` even
   when tracked (accepted here: the lines were v1's own).
-- [ ] 2. Merge PR #46 into `feature/central-install`
-- [ ] 3. Merge PR #27 into `main`
+- [x] 2. Merge PR #46 into `feature/central-install`. Merged after an independent review of
+  the step 1 fixes (8 findings, all real ones fixed in `5289a96`). 116 engine tests pass.
+- [x] 3. Merge PR #27 into `main` (`0777ad0`). `pytest tests/`: 167 passed. The dev `.venv`
+  had drifted to tree-sitter 0.25.2 (11 chunker tests failed); restored the 0.21.3 pin
+  with the user's OK.
 - [ ] 4. Local-only guarantee (parallel with 5, 6, 7)
 - [ ] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel)
 - [ ] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel)
