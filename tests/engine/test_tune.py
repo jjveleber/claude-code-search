@@ -544,7 +544,7 @@ def test_days_limits_the_log_that_is_read(home, capsys, monkeypatch):
     rc, out, _ = run(capsys, "--days", "3650")
     assert rc == 0 and "60 queries from 12 sessions" in out
     before = tree()
-    for days in ("0", "-3", "3651"):
+    for days in ("0", "-3", "3651", "99999999999999999999"):
         for flag in ([], ["--apply"], ["--reset"]):
             assert run(capsys, "--days", days, *flag) == (
                 2, "", "code-search tune: --days must be between 1 and "
@@ -1082,8 +1082,11 @@ def test_a_module_that_fails_to_load_is_the_fixed_sentence(home, capsys,
 
 
 # ---- single-field mutation fuzz ----------------------------------------------------
+DELETED = object()
 HOSTILE = ("zqcanaryvalue", "<abs> zqcanary", "", 7, -1, None, True,
-           ["zqcanary"], {"zqcanary": 1})
+           ["zqcanary"], {"zqcanary": 1}, 10 ** 30, float("nan"),
+           "\x1b[31mzqcanary\nzqcanary\x1b[0m", "9999-12-31T23:59:59.000Z",
+           "0001-01-01T00:00:00.000Z", DELETED)
 
 
 def _field_paths(node, prefix=()):
@@ -1112,7 +1115,10 @@ def _mutated(ev, path, value):
         if not isinstance(node, (dict, list)):
             return ev
     if isinstance(node, dict):
-        node[path[-1]] = value
+        if value is DELETED:
+            node.pop(path[-1], None)
+        else:
+            node[path[-1]] = value
     return ev
 
 
