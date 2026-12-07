@@ -130,3 +130,49 @@ def test_repo_watch_stop_prevents_flush_already_in_flight(tmp_path):
     w.stop()
     w._flush()   # simulates a flush that had already started before stop()
     assert not fired.is_set()
+
+
+class _RecordingWatch:
+    """Stands in for RepoWatch: records what the handler enqueues."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.enqueued = []
+
+    def _enqueue(self, rel_path):
+        self.enqueued.append(rel_path)
+
+
+def _moved(root, src, dest):
+    from watchdog.events import FileMovedEvent
+    w = _RecordingWatch(root)
+    watcher._Handler(w).on_any_event(
+        FileMovedEvent(str(w.root / src), str(w.root / dest)))
+    return w.enqueued
+
+
+def test_move_out_of_ignored_dir_enqueues_dest(tmp_path):
+    """Issue #28: the handler looked at src_path only, so a file moved from
+    an ignored dir into the tracked tree was dropped."""
+    assert _moved(tmp_path, "build/gen.py", "src/gen.py") == ["src/gen.py"]
+
+
+def test_move_into_ignored_dir_enqueues_src_only(tmp_path):
+    """The tracked source path vanished, so it must trigger a reindex; the
+    ignored destination must not be enqueued."""
+    assert _moved(tmp_path, "src/a.py", "node_modules/a.py") == ["src/a.py"]
+
+
+def test_rename_within_tracked_area_enqueues_both(tmp_path):
+    assert _moved(tmp_path, "old.py", "pkg/new.py") == ["old.py", "pkg/new.py"]
+
+
+def test_move_between_ignored_dirs_enqueues_nothing(tmp_path):
+    assert _moved(tmp_path, "build/a.js", "dist/a.js") == []
+
+
+def test_move_from_outside_repo_enqueues_dest(tmp_path):
+    """A source outside the watch root must not swallow the event."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert _moved(repo, "../elsewhere/a.py", "a.py") == ["a.py"]

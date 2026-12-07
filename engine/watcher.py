@@ -134,14 +134,19 @@ class _Handler(FileSystemEventHandler):
     def on_any_event(self, event):
         if event.is_directory or event.event_type in ("opened", "closed_no_write"):
             return
-        try:
-            rel = str(Path(event.src_path).resolve()
-                      .relative_to(self._w.root))
-        except ValueError:
-            return
-        if should_ignore(self._w.root, rel):
-            return
-        self._w._enqueue(rel)
+        # A move carries two paths. Either side may be tracked, so check both:
+        # src alone drops a file moved in from an ignored dir or from outside
+        # the repo. Older watchdog has no dest_path on non-move events.
+        for path in (event.src_path, getattr(event, "dest_path", "")):
+            if not path:
+                continue
+            try:
+                rel = str(Path(path).resolve().relative_to(self._w.root))
+            except ValueError:
+                continue
+            if should_ignore(self._w.root, rel):
+                continue
+            self._w._enqueue(rel)
 
 
 class RepoWatch:
