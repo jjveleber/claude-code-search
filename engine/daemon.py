@@ -446,7 +446,7 @@ class Daemon:
             args = (r, root, req, status, results, trace or {}, chunks, secs,
                     usagelog.now_ts(), pending)
             t = threading.Thread(target=self._log_search, args=args,
-                                 daemon=True)
+                                 name="usage-log", daemon=True)
             with self._handlers_lock:
                 self._handlers.add(t)
             t.start()
