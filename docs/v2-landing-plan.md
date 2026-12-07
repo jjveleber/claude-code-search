@@ -128,7 +128,7 @@ Phase A: land and harden
 - [ ] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel)
 - [ ] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel)
 - [ ] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel)
-- [ ] 7b. Migrate this machine's ten other v1 installs (after 6)
+- [ ] 7b. One-off cleanup of this machine's ten other v1 installs (after 6)
 
 Phase B: learning
 - [ ] 8. Learning spec
@@ -265,7 +265,7 @@ Done when: `code-search doctor` on this machine reports the GPU, not CPU.
   `fix/pr27-adversarial-review`, `feature/central-install`,
   `feature/search-usage-tracking`, `feature/eval-framework`. Remote and local.
 
-### 7b. Migrate this machine's other v1 installs
+### 7b. One-off cleanup of this machine's other v1 installs
 
 Besides this repo, ten repos on this machine carry a per-project v1 install (surveyed
 2026-12-06, no v1 processes running at the time):
@@ -283,45 +283,58 @@ Besides this repo, ten repos on this machine carry a per-project v1 install (sur
 | `~/code-search-sandbox/cpython` | `model.txt` | Eval sandbox. `.venv` 5G |
 | `~/code-search-sandbox/PrivateBin` | **none** | Eval sandbox. `chroma_db` has no `model.txt`. |
 
-Gaps in `engine/migrate.py` that this survey exposed:
+**This is a one-off cleanup of this machine, not a product feature.** The user decided:
+no general migration work. Do not change `engine/migrate.py`, do not add a `migrate`
+command, do not widen detection. Use what exists where it works and clean the rest by hand.
 
-- **Migration only runs inside `code-search enable`.** There is no way to clean up a repo
-  without also enabling it. Add `code-search migrate [path] [--dry-run]`.
-- **Two repos are not detected at all.** `detect_old_install` needs `.code-search-version`
-  or `chroma_db/model.txt`. Widen it: untracked v1 files (`search_code.py`,
-  `watch_index.py`) or a v1 hook marker in `.claude/settings.local.json` also count.
-- **Old installs put dependencies in the project's own `.venv`**, not `.venv-code-search`.
-  Migration leaves `.venv` alone, which is correct: it cannot tell a venv that exists only
-  for code-search from one the project needs. Roughly 100 GB stays on disk. Migration must
-  report it (path, size, "contains chromadb") and never delete it.
-- **Tracked install files are skipped**, by design. In the two repos above they stay until
-  someone runs `git rm` and pushes.
-- **v1 hooks start the old watcher on every prompt** (`UserPromptSubmit`). A repo that is
-  enabled in v2 while its v1 hook survives would index twice. The settings cleanup must be
-  verified against each repo's real `settings.local.json` shape, with a test per shape found.
+Things the existing migration does not cover, so the cleanup must:
 
-What agents do without asking:
+- Two repos (`eventstream-api`, `PrivateBin`) are not detected by `detect_old_install`.
+  Clean them by hand.
+- Old installs put dependencies in the project's own `.venv`, not `.venv-code-search`.
+  The existing migration never touches `.venv`. Roughly 100 GB.
+- v1 hooks in `.claude/settings.local.json` start the old watcher on every prompt
+  (`UserPromptSubmit`). Every one must be gone, or an enabled repo indexes twice.
+- Install files committed to git in two repos are skipped by the existing migration.
 
-1. Build the three code changes above, with tests, as a PR.
-2. Run `code-search migrate --dry-run` on all ten repos and save the reports.
-3. Run the real migration on all ten. It is trash-based and reversible, except that
-   `.venv-code-search` in TIC-80 is deleted (reproducible).
-4. Enable `~/projects/wa-creel` in v2. It is the only other active project and is the main
-   source of WSL2 dogfood data. Leave the rest cleaned up but not enabled.
-5. Confirm afterwards that no v1 hook remains in any of the ten repos and no v1 process runs.
+Per repo, in this order:
 
-Migration edits tracked files in those repos (`.gitignore`, `CLAUDE.md`,
-`.claude/CLAUDE.md`) and leaves the edits uncommitted. **Do not commit or push in any repo
-other than this one.** wa-creel has uncommitted work: touch nothing there beyond what
-migration itself changes, and list exactly what changed.
+1. Record `git status --short` before touching anything.
+2. Where the repo is detected, run `code-search enable --dry-run`, read it, then
+   `code-search enable`, then `code-search disable` unless the repo is on the enable list.
+   Where it is not detected, do the same cleanup by hand.
+3. Remove what is left: untracked v1 files (`search_code.py`, `watch_index.py`,
+   `index_project.py`, `chunker.py`, `search_server.py`, `chroma_db/`, `.watch_index.*`,
+   v1 hook scripts), v1 hook entries in `.claude/settings.local.json`, v1 Precision Protocol
+   text in `CLAUDE.md` and `.claude/CLAUDE.md`. Move files to
+   `~/.code-search/trash/<repo>/`, do not delete them. Edit settings and markdown in place,
+   keeping everything that is not v1 code-search.
+4. `.venv`: delete it only when it is provably there for code-search alone: the repo tracks
+   no Python project files (`requirements*.txt`, `pyproject.toml`, `setup.py`, `Pipfile`)
+   and nothing else in the repo references `.venv`. Otherwise leave it and list it.
+   Venvs are reproducible, so this is the one place deletion is allowed.
+5. Record `git status --short` after, and list exactly what changed.
+
+Enable list: `~/projects/wa-creel` only (active project, main WSL2 dogfood source), plus
+any repo the user names in the kickoff message.
+
+Rules:
+
+- **Do not commit or push in any repo other than this one.**
+- wa-creel has uncommitted work. Change nothing there beyond the cleanup itself.
+- Leave git-tracked install files in `api-gateway-hub` and `eventstream-api` in place.
+  Removing them needs a commit.
+- Any one-off script used for this lives in the scratchpad, not in this repo.
+
+Done when: no v1 hook remains in any of the ten repos, no v1 process runs,
+`code-search status` shows wa-creel watched, and a before/after report per repo exists.
 
 Left for the user, listed in the step 12 hand-off:
 
-- Deleting the old `.venv` directories (about 100 GB), per repo.
+- Any `.venv` that was not provably code-search-only.
 - `git rm` plus push for the committed install files in `api-gateway-hub` and
   `eventstream-api`.
-- Enabling any repo other than wa-creel.
-- Committing the migration's edits in each repo.
+- Committing the cleanup's edits in each repo.
 
 ## Phase B: learning
 
