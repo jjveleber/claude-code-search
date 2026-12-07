@@ -12,9 +12,11 @@ export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 # (<=60s), even though the real session is still running.
 export CODE_SEARCH_SESSION_PID="$PPID"
 
-# The script arrives on fd 3 so stdin stays the hook payload. Not a heredoc
-# inside <(...): bash 3.2 (macOS) cannot parse one that contains quotes.
-python3 /dev/fd/3 3<<'PYEOF'
+# The script is passed to python as an argument, so stdin stays the hook
+# payload. Not a heredoc inside <(...) or $(...): bash 3.2 (macOS) cannot
+# parse one that contains quotes. Not on an extra file descriptor either:
+# under the stock macOS /usr/bin/python3 the script was not read that way.
+IFS= read -r -d '' SCRIPT <<'PYEOF'
 import json
 import os
 import sys
@@ -85,3 +87,4 @@ print(json.dumps({"hookSpecificOutput": {
     "additionalContext": protocol,
 }}))
 PYEOF
+python3 -c "$SCRIPT"

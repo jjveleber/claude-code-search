@@ -503,10 +503,10 @@ def test_doctor_venv_reports_missing_package(tmp_path, monkeypatch):
     py.parent.mkdir(parents=True)
     py.symlink_to(sys.executable)
     monkeypatch.setattr(cli, "_required_packages",
-                        lambda: ["pytest", "no-such-package-xyz"])
+                        lambda: ["pip", "no-such-package-xyz"])
     c = cli._doctor_venv()
     assert c["status"] == "fail" and "no-such-package-xyz" in c["summary"]
-    assert c["detail"]["packages"]["pytest"]
+    assert c["detail"]["packages"]["pip"]
 
 
 def test_doctor_required_packages_come_from_requirements():
