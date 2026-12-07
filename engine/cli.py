@@ -28,6 +28,13 @@ def _root() -> Path | None:
     return repoident.repo_root(Path.cwd())
 
 
+def _session_id_hint():
+    """The Claude session this search runs in, for the usage log: the first
+    non-empty of the two environment variables, else None."""
+    return os.environ.get("CODE_SEARCH_SESSION_ID") \
+        or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
 def format_results(results) -> None:
     # exact output format copied from search_code.py format_results
     for i, (path, start, end, text, file_type) in enumerate(results, 1):
@@ -54,8 +61,7 @@ def cmd_search(args) -> int:
         resp = client.search(root, " ".join(args.query),
                              n_results=args.top, all_files=args.all,
                              use_bm25=args.bm25,
-                             session_id=os.environ.get("CLAUDE_SESSION_ID",
-                                                       "unknown"))
+                             session_id=_session_id_hint())
     except client.DaemonUnavailable as e:
         print(f"search daemon unavailable: {e}\n"
               f"Run: code-search setup   (then retry)", file=sys.stderr)

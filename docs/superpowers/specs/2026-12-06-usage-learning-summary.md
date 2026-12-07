@@ -21,11 +21,12 @@ this PR.
 Prompt text. File contents. Command output. Grep results. Edit strings. Raw Bash commands:
 only a search query, a grep or find pattern, and in-repo file paths are kept from a command,
 and nothing at all from builds, tests, git writes, `curl`, database clients and the like.
-Paths outside the repo, hostname. Nothing is sent anywhere, and no command has an export
-option.
+Paths outside the repo, hostname. A search query term that starts with `/`, `~` or `..` is
+stored as `<abs>`. Nothing is sent anywhere, and no command has an export option.
 
-**Not guaranteed:** a search query or grep pattern is stored as Claude wrote it. If Claude
-greps for a secret, that string is in the local log (0600, never leaves the machine).
+**Not guaranteed:** apart from that, a search query or grep pattern is stored as Claude
+wrote it. If Claude greps for a secret, that string is in the local log (0600, never leaves
+the machine).
 
 ## The three commands
 
@@ -36,7 +37,8 @@ greps for a secret, that string is in the local log (0600, never leaves the mach
 - `code-search insights --episodes`: failed and unclear episodes in full detail, for a Claude
   session on the same machine to read. Labelled local-only.
 - `code-search tune`: replays logged queries with BM25 off and on (three weights) and shows
-  which wins. Changes nothing unless run with `--apply`, which writes the winner for that
+  which wins. Queries stored with `<abs>` are not replayed; their number is printed as
+  "excluded". Changes nothing unless run with `--apply`, which writes the winner for that
   repo into the local registry and saves the previous values.
 
 ## Decisions made on your behalf

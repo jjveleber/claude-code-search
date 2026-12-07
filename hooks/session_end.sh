@@ -2,7 +2,10 @@
 # SessionEnd: best-effort unwatch. Daemon pid-pruning is the backstop.
 set -uo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+# The user's own PYTHONPATH is not passed on: an empty or relative entry in
+# it would put the working directory (their project) on sys.path. This side
+# is stdlib-only and needs nothing from it.
+export PYTHONPATH="$PLUGIN_ROOT"
 
 # $PPID = the long-lived Claude process that launched this hook (matches the
 # pid session_start.sh registered the watch under). python's own
@@ -16,19 +19,29 @@ export CODE_SEARCH_SESSION_PID="$PPID"
 # parse one that contains quotes. Not on an extra file descriptor either:
 # under the stock macOS /usr/bin/python3 the script was not read that way.
 IFS= read -r -d '' SCRIPT <<'PYEOF'
+import sys
+# `python3 -c` puts the working directory (the user's project) first on
+# sys.path as "": drop it before any other import, so a project's own
+# `engine` package or `json.py` is never imported in place of ours.
+sys.path[:] = [p for p in sys.path if p]
 import json
 import os
-import sys
 from pathlib import Path
 
 from engine import registry
 
 payload = json.load(sys.stdin)
+session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
+# Usage capture first: it depends only on the session state file.
+try:
+    from engine import capture
+    capture.session_ended(payload, session_pid)
+except Exception:
+    pass
 cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
 r = registry.resolve(Path(cwd))
 if not r.registered:
     sys.exit(0)
-session_pid = int(os.environ["CODE_SEARCH_SESSION_PID"])
 
 if not os.environ.get("CODE_SEARCH_SKIP_DAEMON"):   # test escape hatch
     from engine import client

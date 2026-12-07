@@ -48,7 +48,10 @@ def ensure_daemon() -> bool:
     log = open(paths.logs_dir() / "daemon.log", "a")
     env = dict(os.environ, PYTHONPATH=str(PLUGIN_ROOT))
     try:
+        # cwd: `-m` puts the working directory first on sys.path, and that
+        # must not be the user's project (it may have its own `engine`)
         subprocess.Popen([str(py), "-m", "engine.daemon"], env=env,
+                         cwd=str(PLUGIN_ROOT),
                          stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True)
     finally:
@@ -65,7 +68,7 @@ def ensure_daemon() -> bool:
 
 
 def search(repo, query, n_results=5, all_files=False, use_bm25=False,
-           session_id="unknown", warm_deadline=300.0, no_log=False):
+           session_id=None, warm_deadline=300.0, no_log=False):
     payload = {"cmd": "search", "repo": str(repo), "query": query,
                "n_results": n_results, "all_files": all_files,
                "use_bm25": use_bm25, "session_id": session_id,

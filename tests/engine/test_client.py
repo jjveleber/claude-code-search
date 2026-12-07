@@ -78,6 +78,40 @@ def test_search_returns_timeout_after_deadline(monkeypatch):
     assert r == {"ok": False, "status": "timeout"}
 
 
+def test_search_sends_session_id_null_by_default(monkeypatch):
+    sent = []
+    monkeypatch.setattr(client, "request",
+                        lambda payload, timeout=60.0: sent.append(payload)
+                        or {"ok": True, "results": []})
+    client.search("/repo", "query")
+    client.search("/repo", "query", session_id="abc")
+    assert [p["session_id"] for p in sent] == [None, "abc"]
+
+
 def test_ensure_daemon_false_without_venv():
     # venv_python() does not exist in the tmp CODE_SEARCH_HOME
     assert client.ensure_daemon() is False
+
+
+def test_daemon_is_not_started_in_the_callers_directory(monkeypatch, tmp_path):
+    """`python -m engine.daemon` puts the working directory first on sys.path.
+    Started in the user's project, a project `engine` package would be run by
+    the venv python in place of the plugin's."""
+    py = paths.venv_python()
+    py.parent.mkdir(parents=True)
+    py.touch()
+    seen = {}
+
+    def fake_popen(argv, **kw):
+        seen.update(kw, argv=argv)
+        raise OSError("not started in this test")
+
+    monkeypatch.setattr(client.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(client, "request",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            client.DaemonUnavailable("down")))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(OSError):
+        client.ensure_daemon()
+    assert seen["argv"][1:] == ["-m", "engine.daemon"]
+    assert seen["cwd"] == str(client.PLUGIN_ROOT)

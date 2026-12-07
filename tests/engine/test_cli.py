@@ -120,6 +120,33 @@ def test_search_daemon_unavailable(tmp_path, monkeypatch, capsys):
     assert "daemon unavailable" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("env,expected", [
+    ({}, None),
+    ({"CLAUDE_SESSION_ID": "never-set-by-claude"}, None),
+    ({"CLAUDE_CODE_SESSION_ID": "from-claude"}, "from-claude"),
+    ({"CODE_SEARCH_SESSION_ID": "from-hook",
+      "CLAUDE_CODE_SESSION_ID": "from-claude"}, "from-hook"),
+    ({"CODE_SEARCH_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": "from-claude"},
+     "from-claude"),
+    ({"CODE_SEARCH_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": ""}, None),
+])
+def test_search_sends_session_id_hint(tmp_path, monkeypatch, env, expected):
+    repo = make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    registry.enable(repo)
+    for name in ("CODE_SEARCH_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                 "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    sent = {}
+    monkeypatch.setattr(
+        cli.client, "search",
+        lambda root, query, **kw: sent.update(kw) or {"ok": True, "results": []})
+    assert cli.main(["search", "x"]) == 2
+    assert sent["session_id"] == expected
+
+
 # --- enable --dry-run / daemon-unavailable ---
 
 def test_enable_dry_run_changes_nothing(tmp_path, monkeypatch, capsys):
@@ -546,3 +573,38 @@ def test_doctor_log_tail_is_readable(tmp_path):
     assert cli._log_tail(log) == ["Loading model", "Scanning files... 3 / 3",
                                   "Batches: 100%|##########| 1/1", "Done"]
     assert cli._log_tail(tmp_path / "missing.log") == []
+
+
+def test_cli_never_imports_from_the_project_directory(tmp_path):
+    """The CLI runs in the user's project. A project with its own `engine`
+    package or a `json.py` must not be imported in place of the plugin's
+    engine or the standard library, and the command must still work there."""
+    import os
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    repo = make_repo(tmp_path)
+    marker = tmp_path / "project-code-ran"
+    (repo / "engine").mkdir()
+    for shadow in (repo / "engine" / "__init__.py", repo / "json.py",
+                   repo / "argparse.py"):
+        shadow.write_text(f"open({str(marker)!r}, 'w').close()\n")
+    registry.enable(repo)
+    # a relative entry in the user's own PYTHONPATH must not help either
+    env = dict(os.environ, CODE_SEARCH_HOME=str(tmp_path / "csh"),
+               PYTHONPATH=".:")
+    out = subprocess.run([str(root / "bin" / "code-search"), "status"],
+                         cwd=repo, env=env, capture_output=True, text=True)
+    assert not marker.exists(), "project code was imported by the CLI"
+    assert out.returncode == 0, out.stderr
+    # the repo is found from the working directory, as before
+    assert str(repo.resolve()) in out.stdout
+    assert "daemon: not running" in out.stdout
+    out = subprocess.run([str(root / "bin" / "code-search"), "gc"],
+                         cwd=repo / "engine", env=env, capture_output=True,
+                         text=True)
+    assert out.returncode == 0 and "gc:" in out.stdout, out.stderr
+    assert not marker.exists()
+    out = subprocess.run([str(root / "bin" / "code-search"), "--help"],
+                         cwd=repo, env=env, capture_output=True, text=True)
+    assert out.returncode == 0 and "usage: code-search" in out.stdout

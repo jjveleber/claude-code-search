@@ -711,8 +711,12 @@ def test_search_with_no_log_is_not_written_to_usage_log(monkeypatch, tmp_path):
     try:
         req = {"repo": str(repo), "query": "x"}
         assert d.cmd_search(dict(req, no_log=True))["ok"]
+        with d._handlers_lock:
+            assert not d._handlers, "no logging thread for a no_log search"
         assert not log.exists()
         assert d.cmd_search(req)["ok"]
+        # the record is written after the response, on its own thread
+        assert len(_search_records(d)) == 1
         assert len(log.read_text().splitlines()) == 1
     finally:
         d.queue.stop()
@@ -760,3 +764,333 @@ def test_loaded_model_records_its_device(daemon):
         time.sleep(1.0)
     assert model["state"] == "ready"
     assert model["device"].split(":")[0] in ("cpu", "cuda", "mps")
+
+
+# ---- usage log: schema v2 search records ------------------------------------
+def _search_records(d=None, want=1, timeout=10.0):
+    """The logged search records. The record is written after the response,
+    on its own thread, so wait for it (bounded)."""
+    from engine import usagelog
+    deadline = time.time() + timeout
+    while True:
+        if d is not None:
+            with d._handlers_lock:
+                threads = list(d._handlers)
+            for t in threads:
+                t.join(timeout)
+        events, skipped = usagelog.read_events()
+        recs = [e for e in events if e["type"] == "search"]
+        if len(recs) >= want or time.time() > deadline:
+            assert skipped == 0
+            return recs
+        time.sleep(0.05)
+
+
+class _FakeTraceRI:
+    """Stands in for RepoIndex: two chunks of one file merged into MATCH 1,
+    one chunk of another file as MATCH 2, one candidate not returned."""
+    def __init__(self, results=None):
+        self.results = results
+
+    def count(self):
+        return 7
+
+    def search(self, query, n_results=5, all_files=False, use_bm25=False,
+               trace=None):
+        if self.results is not None:
+            trace.update(candidates=[], bm25_active=False, n_candidates=7,
+                         filter="file_type")
+            return self.results
+
+        def cand(rank, path, start, end, returned=True):
+            return {"rank": rank, "returned": returned,
+                    "chunk_id": f"{path}::{rank}", "path": path,
+                    "start_line": start, "end_line": end, "file_type": "prod",
+                    "lang": "python", "hash": "0123456789abcdef",
+                    "sem_rank": rank, "sem_dist": 0.1 * rank,
+                    "bm25_rank": None, "bm25_score": None, "rrf": None}
+        trace.update(
+            candidates=[cand(1, "b.py", 1, 10), cand(2, "a.py", 30, 40),
+                        cand(3, "a.py", 41, 50),
+                        cand(4, "c.py", 1, 5, returned=False)],
+            bm25_active=False, n_candidates=7, filter="file_type")
+        return [["a.py", 30, 50, "CHUNKTEXTCANARY a", "prod"],
+                ["b.py", 1, 10, "CHUNKTEXTCANARY b", "prod"]]
+
+
+def _inproc_daemon(monkeypatch, tmp_path, ri):
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    d.indexes[reg.repo_id] = ri
+    return d, repo, reg
+
+
+def test_search_record_block_matches_printed_results(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    resp = d.cmd_search({"repo": str(repo), "query": "idle exit",
+                         "n_results": 3, "session_id": "sess-1"})
+    assert resp["ok"] and len(resp["results"]) == 2
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert rec["status"] == "ok" and rec["result_count"] == 2
+    assert rec["session_id"] == "sess-1"
+    # printed order is path order, relevance order is rank: both are kept
+    assert [(c["rank"], c["path"], c["returned"], c["block"])
+            for c in rec["candidates"]] == [
+        (1, "b.py", True, 2), (2, "a.py", True, 1), (3, "a.py", True, 1),
+        (4, "c.py", False, None)]
+    assert rec["settings"] == {
+        "n_results": 3, "all_files": False, "use_bm25": False,
+        "bm25_active": False, "bm25_weight": 1.0, "rrf_k": 60,
+        "n_candidates": 7, "filter": "file_type"}
+    assert rec["index"]["chunks"] == 7 and rec["index"]["pending"] is False
+    raw = paths.usage_log_path().read_text()
+    assert "CHUNKTEXTCANARY" not in raw, "chunk text must never be logged"
+
+
+def test_search_record_no_results_and_null_session(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI([]))
+    for sid in (None, "unknown value; rm -rf", 17):
+        req = {"repo": str(repo), "query": "nothing like this"}
+        if sid is not None:
+            req["session_id"] = sid
+        resp = d.cmd_search(req)
+        assert resp["ok"] and resp["results"] == []
+    recs = _search_records(d, want=3)
+    d.queue.stop()
+    assert len(recs) == 3
+    for rec in recs:
+        assert rec["status"] == "no_results"
+        assert rec["candidates"] == [] and rec["result_count"] == 0
+        assert rec["session_id"] is None
+        assert rec["settings"]["n_results"] == 5
+    raw = paths.usage_log_path().read_text()
+    assert "rm -rf" not in raw
+
+
+def test_search_record_for_empty_and_index_error(monkeypatch, tmp_path):
+    class Empty:
+        def count(self):
+            return 0
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, Empty())
+    d.queue._succeeded.add(reg.repo_id)
+    assert d.cmd_search({"repo": str(repo), "query": "x"})["status"] == "empty"
+    d.queue._succeeded.discard(reg.repo_id)
+    d.queue._failed[reg.repo_id] = "ValueError: boom"
+    assert d.cmd_search({"repo": str(repo), "query": "x"})["status"] \
+        == "index_error"
+    # warming is polled every 2 s by the client: never logged
+    del d.queue._failed[reg.repo_id]
+    d.queue._pending.add(reg.repo_id)
+    assert d.cmd_search({"repo": str(repo), "query": "x"})["status"] == "warming"
+    d.queue._pending.discard(reg.repo_id)
+    recs = _search_records(d, want=2)
+    d.queue.stop()
+    assert [r["status"] for r in recs] == ["empty", "index_error"]
+    for rec in recs:
+        assert rec["candidates"] == [] and rec["result_count"] == 0
+        assert rec["index"]["chunks"] == 0
+        assert rec["index"]["indexed_at"] is None
+    assert recs[1]["index"]["pending"] is True     # the last index run failed
+
+
+def test_search_response_is_not_delayed_by_logging(monkeypatch, tmp_path):
+    """head and dirty come from git, which can be slow on a large repo. That
+    work happens after the response, never before it."""
+    from engine import daemon as daemon_mod, usagelog
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    calls = []
+
+    def slow_git(root, *args):
+        calls.append(args)
+        time.sleep(0.7)
+        return None
+
+    monkeypatch.setattr(usagelog, "git_out", slow_git)
+    t0 = time.time()
+    resp = d.cmd_search({"repo": str(repo), "query": "q"})
+    took = time.time() - t0
+    assert resp["ok"]
+    after_response = usagelog.now_ts()
+    assert took < 0.5, f"response waited for the usage log ({took:.2f}s)"
+    assert not paths.usage_log_path().exists(), "record written before response"
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert len(calls) == 2
+    assert rec["index"]["head"] is None and rec["index"]["dirty"] is None
+    # ts is when the search finished, not when the record was written
+    assert rec["ts"] <= after_response
+
+
+def test_capture_false_writes_no_search_record(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    paths.config_path().write_text(json.dumps({"capture": False}))
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    with d._handlers_lock:
+        assert not d._handlers, "no logging thread when capture is off"
+    assert not paths.usage_log_path().exists()
+    paths.config_path().write_text(json.dumps({"capture": True}))
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    assert len(_search_records(d)) == 1
+    d.queue.stop()
+
+
+def test_dropped_search_record_is_reported_not_raised(monkeypatch, tmp_path,
+                                                      capsys):
+    from engine import usagelog
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    seen = []
+    monkeypatch.setattr(usagelog, "append",
+                        lambda event, block=True: seen.append(block) or False)
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    _search_records(d, want=0)
+    d.queue.stop()
+    assert seen == [False], "the daemon must never block on the usage log"
+    assert "[usage-log] search record dropped" in capsys.readouterr().out
+
+
+def test_real_search_writes_full_v2_record(daemon, tmp_path):
+    from engine import registry
+    repo = make_repo(tmp_path)
+    (repo / "auth.py").write_text("def authenticate(u, p):\n    return True\n")
+    (repo / "README.md").write_text("# docs\nauthenticate users here\n")
+    _git("add", ".", cwd=repo)
+    _git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "more",
+         cwd=repo)
+    reg = registry.enable(repo)
+    assert _req({"cmd": "watch", "repo": str(repo),
+                 "session_pid": os.getpid()})["ok"]
+    res = _req({"cmd": "search", "repo": str(repo), "query": "authentication",
+                "n_results": 5, "session_id": None})
+    assert res["ok"] and res["results"]
+    (rec,) = _search_records()
+    assert set(rec) == {
+        "v", "type", "ts", "session_id", "repo_id", "family_id", "search_id",
+        "status", "query", "settings", "index", "build", "latency_ms",
+        "result_count", "candidates"}
+    assert rec["v"] == 2 and rec["type"] == "search" and rec["status"] == "ok"
+    assert rec["session_id"] is None
+    assert rec["repo_id"] == reg.repo_id and rec["family_id"] == reg.family_id
+    assert len(rec["search_id"]) == 32 and int(rec["search_id"], 16) >= 0
+    assert rec["query"] == "authentication"
+    assert rec["settings"] == {
+        "n_results": 5, "all_files": False, "use_bm25": False,
+        "bm25_active": False, "bm25_weight": 1.0, "rrf_k": 60,
+        "n_candidates": 3, "filter": "file_type"}
+    idx = rec["index"]
+    assert set(idx) == {"indexed_at", "chunks", "model", "head", "dirty",
+                        "pending"}
+    assert idx["chunks"] == 3 and idx["model"] == "nomic-ai/CodeRankEmbed"
+    assert idx["indexed_at"].endswith("Z") and idx["indexed_at"] <= rec["ts"]
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    assert idx["head"] == head and len(head) == 40
+    assert idx["dirty"] is False and idx["pending"] is False
+    manifest = json.loads((Path(__file__).resolve().parents[2]
+                           / ".claude-plugin" / "plugin.json").read_text())
+    assert rec["build"]["version"] == manifest["version"]
+    assert set(rec["build"]) == {"version", "commit"}
+    assert isinstance(rec["latency_ms"], int)
+    assert rec["result_count"] == len(res["results"])
+    # README.md is a doc: filtered out, so not a candidate
+    assert sorted(c["path"] for c in rec["candidates"]) == ["a.py", "auth.py"]
+    for c in rec["candidates"]:
+        assert c["returned"] is True
+        row = res["results"][c["block"] - 1]
+        assert row[0] == c["path"] and row[1] <= c["start_line"] \
+            and c["end_line"] <= row[2]
+    raw = paths.usage_log_path().read_text()
+    assert "return True" not in raw, "chunk text must never be logged"
+    assert oct(paths.usage_log_path().stat().st_mode & 0o777) == "0o600"
+    assert oct(paths.home().stat().st_mode & 0o777) == "0o700"
+
+    # a tracked file modified after the commit: dirty
+    (repo / "auth.py").write_text("def authenticate(u, p):\n    return False\n")
+    assert _req({"cmd": "search", "repo": str(repo), "query": "zzz",
+                 "n_results": 1})["ok"]
+    recs = _search_records(want=2)
+    assert recs[1]["index"]["dirty"] is True
+    assert [c["returned"] for c in recs[1]["candidates"]] == [True, False]
+    assert [c["block"] for c in recs[1]["candidates"]] == [1, None]
+
+
+# ---- review round ----------------------------------------------------------
+def test_search_record_query_has_no_outside_paths(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    assert d.cmd_search({"repo": str(repo),
+                         "query": "auth in /Users/alice/proj ~/x ../up"})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert rec["query"] == "auth in <abs> <abs> <abs>"
+    assert "alice" not in paths.usage_log_path().read_text()
+
+
+def test_log_thread_git_calls_take_no_locks_and_spawn_no_extra_git(
+        monkeypatch, tmp_path):
+    """`git status` after a search must not take .git/index.lock (a concurrent
+    `git add` would fail), and the log thread asks git two things only."""
+    real = subprocess.run
+    seen = []
+
+    def spy(argv, *a, **kw):
+        if argv and argv[0] == "git" \
+                and threading.current_thread().name == "usage-log":
+            seen.append((list(argv), kw.get("env")))
+        return real(argv, *a, **kw)
+
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    assert len(rec["index"]["head"]) == 40 and rec["index"]["dirty"] is False
+    assert [argv[4] for argv, _ in seen] == ["rev-parse", "status"], seen
+    for argv, env in seen:
+        assert argv[:2] == ["git", "--no-optional-locks"], argv
+        assert env["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_search_status_does_not_touch_the_git_index(monkeypatch, tmp_path):
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    index = repo / ".git" / "index"
+    os.utime(repo / "a.py")           # stale stat info: plain status rewrites
+    before = (index.read_bytes(), index.stat().st_mtime_ns)
+    assert d.cmd_search({"repo": str(repo), "query": "q"})["ok"]
+    _search_records(d)
+    d.queue.stop()
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("words", [
+    ["how", "/api/users", "route", "works"],
+    ["~/.config", "loader"],
+    ["two words /home/alice/x", "../up"],
+    ["--", "--flag=/abs", "q"],
+])
+def test_stored_query_equals_the_hook_search_pattern(monkeypatch, tmp_path,
+                                                     words):
+    """The join between a search record and the Bash event of the same
+    command is on text: the daemon's `query` and the hook's segment `pattern`
+    must be the same string, also when a term was replaced by <abs>."""
+    import argparse
+    import shlex
+    from engine import capture
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
+    # the query as the CLI builds it from its arguments
+    p = argparse.ArgumentParser()
+    p.add_argument("query", nargs="+")
+    p.add_argument("--top", type=int, default=5)
+    query = " ".join(p.parse_args(words).query)
+    assert d.cmd_search({"repo": str(repo), "query": query})["ok"]
+    (rec,) = _search_records(d)
+    d.queue.stop()
+    command = "code-search search " + " ".join(shlex.quote(w) for w in words)
+    kind, (seg,) = capture.bash_segments(command, str(repo), str(repo))
+    assert kind == "search"
+    assert seg["pattern"] == rec["query"]
+    if any(w.startswith(("/", "~", "..")) for w in " ".join(words).split()):
+        assert "<abs>" in rec["query"]

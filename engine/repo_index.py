@@ -15,8 +15,10 @@ from chromadb.config import Settings
 from engine.chunker import chunk_file
 from engine.classify import LANG_MAP, classify_file, detect_languages, choose_model
 from engine.embedding import HFCodeEmbeddingFunction
+from engine import usagelog
 
 COLLECTION_NAME = "project_code"
+RRF_K = 60
 CHROMA_MAX_BATCH = 5000
 _DOC_LANGS = frozenset({"restructuredtext", "markdown"})
 
@@ -40,7 +42,7 @@ def _tokenize_for_bm25(text):
     return [t for t in text.lower().split() if len(t) > 1]
 
 
-def _rrf_merge(semantic_ids, bm25_ids, k=60):
+def _rrf_merge(semantic_ids, bm25_ids, k=RRF_K):
     scores = {}
     for rank, cid in enumerate(semantic_ids, 1):
         scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
@@ -383,6 +385,9 @@ class RepoIndex:
             f"{bm25_msg}"
         )
 
+        _atomic_write(self.index_dir / "index_meta.json",
+                      json.dumps({"indexed_at": usagelog.now_ts()}))
+
         self.invalidate_caches()
         return {
             "files_scanned": files_scanned,
@@ -421,11 +426,15 @@ class RepoIndex:
             self._bm25_loaded = True   # flag LAST: corpus is fully built now
         return self._bm25
 
-    def search(self, query, n_results=5, all_files=False, use_bm25=False):
+    def search(self, query, n_results=5, all_files=False, use_bm25=False,
+               trace=None):
+        """When `trace` is a dict it is filled with what the search did
+        (candidates in fused order, bm25_active, n_candidates, filter) for
+        the usage log. The return value is the same either way."""
         with self._in_use():
-            return self._search(query, n_results, all_files, use_bm25)
+            return self._search(query, n_results, all_files, use_bm25, trace)
 
-    def _search(self, query, n_results, all_files, use_bm25):
+    def _search(self, query, n_results, all_files, use_bm25, trace=None):
         client = self._chroma()
         try:
             collection = client.get_collection(name=COLLECTION_NAME)
@@ -461,19 +470,22 @@ class RepoIndex:
             query_embeddings=[query_embedding],
             n_results=n_candidates,
             **({"where": where} if where else {}),
-            include=["metadatas", "documents"],
+            include=["metadatas", "documents", "distances"],
         )
 
         semantic_ids = results["ids"][0]
 
         meta_cache = {}
+        raw_meta = {}      # cid -> stored metadata, for the trace
         for i, cid in enumerate(semantic_ids):
             m = results["metadatas"][0][i]
+            raw_meta[cid] = m
             meta_cache[cid] = (m["path"], m["start_line"], m["end_line"],
                                results["documents"][0][i], m.get("file_type", ""))
 
         loaded = self._load_bm25() if use_bm25 else None
         bm25, id_list = loaded if loaded is not None else (None, [])
+        bm25_ids, bm25_scores = [], []
         if bm25 is not None and id_list:
             tokenized_query = _tokenize_for_bm25(query)
             bm25_scores = bm25.get_scores(tokenized_query)
@@ -496,6 +508,7 @@ class RepoIndex:
                     continue
                 meta_cache[cid] = (m["path"], m["start_line"], m["end_line"],
                                    extra["documents"][i], ft)
+                raw_meta[cid] = m
 
         items = []
         seen_ids = set()
@@ -505,6 +518,40 @@ class RepoIndex:
                 items.append(meta_cache[cid])
             if len(items) >= n_results:
                 break
+
+        if trace is not None:
+            bm25_active = bm25 is not None and bool(id_list)
+            sem_rank = {cid: i for i, cid in enumerate(semantic_ids, 1)}
+            bm25_rank = {cid: i for i, cid in enumerate(bm25_ids, 1)}
+            bm25_score = {cid: float(bm25_scores[top_indices[i]])
+                          for i, cid in enumerate(bm25_ids)}
+            candidates = []
+            for cid in merged_ids:
+                if cid not in meta_cache or len(candidates) >= 8 * n_results:
+                    continue
+                m = raw_meta[cid]
+                rank = len(candidates) + 1
+                sr, br = sem_rank.get(cid), bm25_rank.get(cid)
+                candidates.append({
+                    "rank": rank, "returned": rank <= n_results,
+                    "chunk_id": cid, "path": m["path"],
+                    "start_line": m["start_line"], "end_line": m["end_line"],
+                    "file_type": m.get("file_type", ""),
+                    "lang": m.get("lang", ""),
+                    "hash": str(m.get("hash", ""))[:16],
+                    "sem_rank": sr,
+                    "sem_dist": float(results["distances"][0][sr - 1])
+                    if sr else None,
+                    "bm25_rank": br,
+                    "bm25_score": bm25_score.get(cid),
+                    "rrf": (sum(1.0 / (RRF_K + r) for r in (sr, br) if r)
+                            if bm25_active else None),
+                })
+            trace["candidates"] = candidates
+            trace["bm25_active"] = bm25_active
+            trace["n_candidates"] = n_candidates
+            trace["filter"] = ("file_type" if use_file_type
+                               else "lang" if where else "none")
 
         return merge_chunks(items)
 
