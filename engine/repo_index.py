@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import chromadb
+from chromadb.config import Settings
 
 from engine.chunker import chunk_file
 from engine.classify import LANG_MAP, classify_file, detect_languages, choose_model
@@ -150,7 +151,8 @@ class RepoIndex:
                 self.index_dir.mkdir(parents=True, exist_ok=True)
                 with _CHROMA_LOCK:
                     self._client = chromadb.PersistentClient(
-                        path=str(self.index_dir))
+                        path=str(self.index_dir),
+                        settings=Settings(anonymized_telemetry=False))
             return self._client
 
     def is_closed(self) -> bool:

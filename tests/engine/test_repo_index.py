@@ -164,7 +164,7 @@ def test_chroma_client_created_once_under_concurrent_access(tmp_path, monkeypatc
 
     created = []
 
-    def slow_client(path):
+    def slow_client(path, **kwargs):
         time.sleep(0.05)          # widen the check-then-create window
         created.append(path)
         return object()

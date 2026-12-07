@@ -8,6 +8,14 @@ def _maybe_enable_amd_wsl2_gpu():
 
 _maybe_enable_amd_wsl2_gpu()
 
+# Before any import that can pull in huggingface_hub: it reads the offline
+# and telemetry variables once, at import.
+from engine import offline
+
+# Decided once: the same answer sets the environment here and chooses how the
+# model is loaded below.
+_OFFLINE = offline.apply()
+
 import psutil
 
 from chromadb.utils.embedding_functions import EmbeddingFunction
@@ -16,6 +24,37 @@ _CODERANK_QUERY_PREFIX = "Represent this query for searching relevant code: "
 
 # Global cache for the embedding model
 _EMB_MODEL_CACHE = {}
+
+
+def _load(model_name, device):
+    from sentence_transformers import SentenceTransformer
+    revision = offline.MODEL_REVISIONS.get(model_name)
+    if revision is None:
+        # No pinned revision: never run the model repo's own code.
+        return SentenceTransformer(model_name, device=device)
+    from huggingface_hub import snapshot_download
+    try:
+        # Resolve the pinned snapshot here and load it as a plain directory.
+        # Passing the repo name instead would leave part of the load
+        # unpinned: the model's own from_pretrained drops `revision` and
+        # fetches the weights from the repo's main branch. token=False: the
+        # model is public, so no account token is sent with the download.
+        path = snapshot_download(
+            model_name, revision=revision, cache_dir=offline.hub_cache_dir(),
+            local_files_only=_OFFLINE, token=False)
+        return SentenceTransformer(path, trust_remote_code=True,
+                                   local_files_only=True, device=device)
+    except Exception as e:
+        if not _OFFLINE:
+            raise
+        # "Cached" only means every file is present. A damaged one would
+        # otherwise fail the same way on every start, offline, forever.
+        model_dir = offline.model_cache_dir(model_name)
+        raise RuntimeError(
+            f"the cached copy of {model_name} could not be loaded "
+            f"({type(e).__name__}: {e}). To download it again, delete "
+            f"{model_dir}; the next daemon start then fetches it, and "
+            f"needs network access for that.") from e
 
 
 class HFCodeEmbeddingFunction(EmbeddingFunction):
@@ -27,8 +66,7 @@ class HFCodeEmbeddingFunction(EmbeddingFunction):
             return
 
         print(f"Loading model: {model_name}")
-        from sentence_transformers import SentenceTransformer
-        st_model = SentenceTransformer(model_name, trust_remote_code=True, device=device)
+        st_model = _load(model_name, device)
         st_model.max_seq_length = 512
         print(f"  Device: {st_model.device}")
         self._st_model = st_model
