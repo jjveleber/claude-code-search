@@ -264,10 +264,10 @@ A search record is **attributed** when layer 1 or layer 2 placed it in a task.
 - Retention: by size only. The live file plus `KEEP = 9` rotated files, about 100 MiB.
   Estimated volume on a heavy day is about 0.5 MiB, so this holds months of dogfooding.
   Nothing is deleted by age. `--days` on the commands only filters what is read.
-- `usagelog.read_events(days=None)` takes `LOCK_SH` on `usage.lock` only while it opens the
-  live and rotated files, releases it, then reads from the open descriptors oldest first. It
-  yields parsed events, skipping lines that fail to parse or whose `v` is not 2, and exposes
-  the count of skipped lines. The existing v1 lines (no `v`) are skipped.
+- `usagelog.read_events(days=None) -> (events, skipped)`: `events` is a list of dict, oldest
+  first; `skipped` is an int, the number of lines that failed to parse or whose `v` is not 2.
+  It takes `LOCK_SH` on `usage.lock` only while it opens the live and rotated files, releases
+  it, then reads from the open descriptors. The existing v1 lines (no `v`) are skipped.
 - Off switch: `~/.code-search/config.json` `{"capture": false}`. Default (file or key absent)
   is `true`. When false, `session_started` writes no state entry and no event, and the daemon
   logs no search records. Read once per SessionStart and once per search.
@@ -465,7 +465,7 @@ Exactly one tool-specific object is present:
 | Grep | `grep` | `pattern` string, `glob` string or null, `output_mode` string or null (pattern rule on the first two) |
 | Glob | `glob` | `pattern` string (pattern rule) |
 | Edit, Write, MultiEdit, NotebookEdit | `edit` | `start_line` int or null, `end_line` int or null, `lines_source` `"patch"`, `"scan"`, `"whole"` or null, `created` bool or null |
-| Bash | `bash` | `kind` `"search"`, `"locate"` or `"other"`; `segments` array of `{cmd: string, pattern: string or null, paths: array of string}` |
+| Bash | `bash` | `kind` `"search"`, `"locate"` or `"other"`; `segments` array of `{type: "search", "grep", "find" or "read"; cmd: string; pattern: string or null; paths: array of string}` |
 
 **Edit line range.** Lines refer to the file after the edit. One rule for every edit tool,
 first match wins:
@@ -497,7 +497,7 @@ Sets: `GREPS = {grep, egrep, fgrep, rg, ag, ack}`, `READERS = {cat, head, tail, 
 
 1. If the command contains `$(`, a backtick, or `<<`: no segment text is trusted. If
    `code-search` followed by `search` appears as two adjacent whitespace-separated words,
-   `kind = "search"` with `segments = [{"cmd": "code-search search", "pattern": null, "paths": []}]`.
+   `kind = "search"` with `segments = [{"type": "search", "cmd": "code-search search", "pattern": null, "paths": []}]`.
    Otherwise `kind = "other"`, `segments = []`. Stop.
 2. Tokenize with `shlex.shlex(command, posix=True, punctuation_chars=True)`,
    `whitespace_split = True`. On `ValueError`: `kind = "other"`, `segments = []`. Stop.
@@ -505,16 +505,27 @@ Sets: `GREPS = {grep, egrep, fgrep, rg, ag, ack}`, `READERS = {cat, head, tail, 
    for each segment whether the operator before it was `|` (**piped-into**). In each segment
    drop leading `NAME=value` words. `w1` = basename of the first remaining word, `w2` = the
    next word.
-4. Classify each segment. A token is a **flag** if it starts with `-`. A token is an
-   **in-repo path** if, resolved against the hook `cwd`, it exists and is under the repo
-   root; it is stored by the path rule. Tokens containing `$` are never stored.
+4. Classify each segment. The bold name below is stored as the segment's `type`
+   (`"search"`, `"grep"`, `"find"`, `"read"`); step 10 rules that say "search segment",
+   "grep or find segment" or "read segment" test that field, never `cmd`.
+   A token is a **flag** if it starts with `-`. A token is an **in-repo path** if, resolved
+   against the hook `cwd`, it exists and is under the repo root; it is stored by the path
+   rule. Tokens containing `$` are never stored.
+   **Command words** are `w1`, or `w1 w2` for `git grep`, `git ls-files` and
+   `code-search search`; "first non-flag token" always means the first one after the command
+   words. **Stop rule** (all four types): argument extraction stops at the first token that
+   consists of redirect or parenthesis characters (`>`, `>>`, `>&`, `<`, `(`, `)` and the
+   like, as `shlex` with `punctuation_chars` emits them), and a token that is a bare digit
+   directly before that token is dropped. Nothing at or after the stop is stored. So
+   `code-search search "daemon idle" 2>&1 | head` stores pattern `daemon idle`, and
+   `grep foo src 2>/dev/null` stores pattern `foo`, path `src`, never `/dev/null`.
    - **search**: `w1 == "code-search"` and `w2 == "search"`. Stored:
      `cmd = "code-search search"`, `pattern` = the non-flag words after `search` joined by one
      space (the value after `--top` is skipped), or null if any of them contains `$`,
      `paths = []`.
    - **grep**: not piped-into, and `w1` in `GREPS`, or `w1 == "git"` and `w2 == "grep"`.
      Stored: `cmd` = `w1` (or `git grep`), `pattern` = the value after `-e` if present, else
-     the first non-flag token, skipping the value of `-A`, `-B`, `-C`, `-m`, `-g`, `-t`,
+     the first non-flag token after the command words, skipping the value of `-A`, `-B`, `-C`, `-m`, `-g`, `-t`,
      `-f`, `--glob`, `--type`, `--include`, `--exclude`, `--exclude-dir`, `--max-count`
      (pattern rule applied); `paths` = the later tokens that are in-repo paths.
    - **find**: not piped-into, and `w1` in `FINDERS`, or `w1 == "git"` and `w2 == "ls-files"`.
@@ -595,11 +606,13 @@ keep tokens of length at least `TERM_MIN_LEN`.
 (empty for `no_results`).
 
 - **Open of path `p`**: a later `tool` event in the same episode, any actor, that is a Read
-  with `path == p`, a Grep with `path == p`, or a Bash event with a `read` segment whose
-  `paths` contain `p`.
+  with `path == p`, a Grep with `path == p`, or a Bash event with a segment of `type` `"read"` whose
+  `cmd` is in `OPEN_CMDS = {cat, head, tail, less, sed, awk}` and whose `paths` contain `p`.
+  Read segments with `cmd` `ls`, `wc` or `tree` are locating calls but not opens: they do
+  not show content.
 - **Credit**: an open or an edit of `p` is credited to the most recent earlier scored search
   in the episode whose `R` contains `p`, **unless** `p` was already touched in the episode
-  before that search (a Read, Grep-with-path, read segment or Edit of `p`, any actor). A
+  before that search (an open or an Edit of `p`, any actor). A
   path Claude already knew is not a hit.
 - **Hit**: at least one credited open or edit.
 - **`hit_rank`** and **`rank_basis`**: for each credited event, if it has a line range (Read
@@ -745,7 +758,7 @@ code-search insights --episodes [--repo] [--days N] [--limit N]
 
 ### 4.2 Pipeline (`engine/insights.py`)
 
-1. `usagelog.read_events(days)`.
+1. `events, skipped = usagelog.read_events(days)`.
 2. `build_tasks(events)`: group by `session_id`, assign events to tasks (2.7).
 3. `join_searches(tasks, events)`: attribute search records (2.4).
 4. `build_episodes(tasks)`: merge rule, flags, per-search outcomes, labels (2.7, 2.8).
@@ -894,7 +907,9 @@ Expected ranges live in the repo as plain numbers in `engine/health_ranges.json`
 | `measures.<name>.min`, `.max` | float in `[0, 1]` or null; at least one is a number |
 
 **Three judged measures**: hit rate, top-result hit rate, miss rate. **Skip rate is reported
-with no verdict** ("no expected range yet"): it includes good skips, so it mostly measures
+with no verdict** ("no expected range yet"). In `--json` it is a fourth entry of
+`health.measures` with `name` `"skip_rate"`, `n` = `N_e`, `min`, `max`, `low`, `high` null and
+`verdict` `"no_verdict"`; it is not counted in `judged` or `in_range`. Reason: skip rate includes good skips, so it mostly measures
 prompt style, and there is no data to set a range. A later release may add one from WSL2
 dogfood data.
 
@@ -1162,7 +1177,7 @@ depends on 9. Step 11 depends on 10.
 |---|---|---|---|
 | Prerequisites: exec-form hooks, Python 3.9 imports | 0.2 | PR #49 | 9, 10, 11 |
 | Event schema v2, all five types | 2.6 | 9 | 10, 11 |
-| `usagelog.append(event, block=True)`, `usagelog.read_events(days=None)`, `usagelog.secure_dirs()`, `usagelog.capture_enabled()`, `SCHEMA_VERSION` | 2.5 | 9 | 9, 10, 11 |
+| `usagelog.append(event, block=True)`, `usagelog.read_events(days=None) -> (events: list of dict, skipped: int)`, `usagelog.secure_dirs()`, `usagelog.capture_enabled()`, `SCHEMA_VERSION` | 2.5 | 9 | 9, 10, 11 |
 | `paths.sessions_dir()`, `paths.usage_log_path()`, `paths.usage_lock_path()` | 2.3, 2.5 | 9 | 9, 10 |
 | Session state file | 2.3 | 9 | 9 only |
 | `RepoIndex.search(..., trace=None)` and the trace keys | 2.6 | 9 | 10 (`cmd_replay`), 11 |
@@ -1209,7 +1224,10 @@ Tests (in `tests/engine/`):
     the end of 2.6, plus `rg -n pattern src/`, `grep -e pat file`, `git grep foo`,
     `find . -name "*.py"`, a command with `$(...)`, a command with a heredoc, an unbalanced
     quote, `q=x; code-search search "$q"` (pattern null), `a | grep foo` (piped-into, not
-    stored), `sed -i s/a/b/ f` (other).
+    stored), `sed -i s/a/b/ f` (other);
+    `code-search search "daemon idle" 2>&1 | head` stores pattern `daemon idle`;
+    `grep foo src 2>/dev/null` stores pattern `foo` and no `/dev/null`; `git grep foo` stores
+    pattern `foo`, not `grep`; every stored segment has the right `type`.
   - pattern rule: absolute in-repo glob becomes relative, absolute outside-repo becomes `<abs>`.
   - `is_synthetic`: `<agent-message from="x">`, `<task-notification>`, leading whitespace, a
     normal prompt starting with `<div>`.
@@ -1286,7 +1304,7 @@ Tests:
     and `index_error` records are not scored searches;
   - hit; no credit for a path read before the search; strongest hit by line overlap; edit in
     a returned file outside the chunk is a hit only; `hit_rank` with `rank_basis` `lines`
-    and `file`; top-result hit; `cat file` segment counts as an open;
+    and `file`; top-result hit; `cat file` segment counts as an open, `ls file` and `wc -l file` do not;
   - miss (a) within 30 s with unrelated terms; (a) at 60 s with a shared token; no miss at
     60 s with unrelated terms; miss (b); miss (c); unopened; hit plus miss never exceeds the
     search count;

@@ -48,10 +48,15 @@ greps for a secret, that string is in the local log (0600, never leaves the mach
 4. **Capture has an off switch:** `{"capture": false}` in `~/.code-search/config.json`.
 5. **`disable --purge` does not scrub that repo's events from the log** in v2.0.0. Deleting
    the log files by hand is always safe.
-6. **Health ranges start as loose placeholders** (hit rate at least 40%, top-result at least
+6. **Three health measures are judged, not four.** The landing plan listed hit rate,
+   top-result hit rate, miss rate and skip rate, each with an expected range. The spec judges
+   the first three and shows skip rate as a number with no verdict. Reason: skip rate counts
+   good skips too, so it mostly reflects how you phrase prompts, and there is no data yet to
+   set an honest range. A later release can add one from WSL2 dogfood data.
+7. **Health ranges start as loose placeholders** (hit rate at least 40%, top-result at least
    15%, miss rate at most 40%), marked provisional. Hit and top-result may be tightened from
    the `eval/` cpython benchmark if it can be run before release.
-7. **`tune --apply` makes a repo's BM25 setting actually apply to searches** (see below).
+8. **`tune --apply` makes a repo's BM25 setting actually apply to searches** (see below).
 
 ## Changed after review
 
