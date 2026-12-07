@@ -1,5 +1,7 @@
 # engine/setup_venv.py
 """Bootstrap the central venv. Stdlib only; runs under any python3."""
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import os

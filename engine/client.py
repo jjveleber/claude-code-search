@@ -1,4 +1,6 @@
 """Socket client for the daemon. Stdlib only — used by hooks."""
+from __future__ import annotations
+
 import json
 import os
 import socket
@@ -63,10 +65,11 @@ def ensure_daemon() -> bool:
 
 
 def search(repo, query, n_results=5, all_files=False, use_bm25=False,
-           session_id="unknown", warm_deadline=300.0):
+           session_id="unknown", warm_deadline=300.0, no_log=False):
     payload = {"cmd": "search", "repo": str(repo), "query": query,
                "n_results": n_results, "all_files": all_files,
-               "use_bm25": use_bm25, "session_id": session_id}
+               "use_bm25": use_bm25, "session_id": session_id,
+               "no_log": no_log}
     spawns = 0
     deadline = time.time() + warm_deadline
     while True:

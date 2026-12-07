@@ -11,7 +11,11 @@ export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 # unwatch a silent no-op against a pid that was never registered.
 export CODE_SEARCH_SESSION_PID="$PPID"
 
-python3 <(cat <<'PYEOF'
+# The script is passed to python as an argument, so stdin stays the hook
+# payload. Not a heredoc inside <(...) or $(...): bash 3.2 (macOS) cannot
+# parse one that contains quotes. Not on an extra file descriptor either:
+# under the stock macOS /usr/bin/python3 the script was not read that way.
+IFS= read -r -d '' SCRIPT <<'PYEOF'
 import json
 import os
 import sys
@@ -36,5 +40,5 @@ else:
     print(f"code-search: [skip-daemon] session_pid={session_pid}",
           file=sys.stderr)
 PYEOF
-)
+python3 -c "$SCRIPT"
 exit 0

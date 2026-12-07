@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from engine import paths, registry, repoident
+from engine import offline, paths, registry, repoident
 from engine.repo_index import RepoIndex, clone_index, IndexMissingError
 from engine.watcher import IndexQueue, RepoWatch
 
@@ -56,6 +56,7 @@ class Daemon:
         self.model_ready = threading.Event()   # set only on successful load
         self.model_loading = False
         self.model_error = None                # last load failure, or None
+        self.model_device = {}                 # device the model loaded on
         self.shutting_down = threading.Event()
         self._handlers = set()                 # live request-handler threads
         self._handlers_lock = threading.Lock()
@@ -70,10 +71,11 @@ class Daemon:
 
         def load():
             try:
-                from engine.embedding import HFCodeEmbeddingFunction
+                from engine.embedding import HFCodeEmbeddingFunction, device_info
                 HFCodeEmbeddingFunction("nomic-ai/CodeRankEmbed")
                 with self.lock:
                     self.model_loading = False
+                    self.model_device = device_info()
                 self.model_ready.set()
             except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
@@ -314,10 +316,13 @@ class Daemon:
             # the contradictory "not enabled"; the count==0 path below queues
             # its first index.
             r = registry.register_worktree(root)
+        # Read the last load failure BEFORE asking for a retry: the retry
+        # clears model_error, and a search that only ever saw the cleared
+        # state would answer "warming" forever after a failed load.
+        with self.lock:
+            err = self.model_error
         self._ensure_model_async()
         if not self.model_ready.is_set():
-            with self.lock:
-                err = self.model_error
             if err is not None:
                 # Model load failed (e.g. offline first download): don't leave
                 # the user polling "warming" to a dead-end timeout.
@@ -352,7 +357,8 @@ class Daemon:
                 use_bm25=req.get("use_bm25", False))
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
-        self._log_search(r.repo_id, req, results, time.time() - t0)
+        if not req.get("no_log"):   # `doctor` keeps its probe out of the log
+            self._log_search(r.repo_id, req, results, time.time() - t0)
         resp = {"ok": True, "results": results}
         err = self.queue.failed(r.repo_id)
         if err:
@@ -371,14 +377,37 @@ class Daemon:
         self._queue_index(r.repo_id, repoident.repo_root(root), r.bm25)
         return {"ok": True}
 
+    def cmd_load_model(self, req):
+        """Start the model load if it has not started (used by `doctor`,
+        which then polls status for the device)."""
+        self._ensure_model_async()
+        return {"ok": True}
+
     def cmd_status(self, req):
         with self.lock:
             watched = {rid: {"path": w["path"],
-                             "sessions": sorted(w["sessions"])}
+                             "sessions": sorted(w["sessions"]),
+                             "observer": w["watch"].describe()}
                        for rid, w in self.watches.items()}
-        return {"ok": True, "watched": watched,
+            if self.model_ready.is_set():
+                model = dict(self.model_device, state="ready")
+            elif self.model_error is not None:
+                model = {"state": "error", "error": self.model_error}
+            else:
+                model = {"state": "loading" if self.model_loading
+                         else "not_loaded"}
+        # The cache as THIS process sees it: a daemon keeps the environment
+        # of the session that spawned it, which can differ from the CLI's.
+        name = offline.DEFAULT_MODEL
+        model.update(model=name, revision=offline.MODEL_REVISIONS[name],
+                     hub_cache=str(offline.hub_cache_dir()),
+                     cached=offline.is_cached(),
+                     offline=os.environ.get("HF_HUB_OFFLINE") == "1")
+        return {"ok": True, "pid": os.getpid(), "watched": watched,
                 "uptime_s": int(time.time() - self.started),
-                "queue_pending": self.queue.pending()}
+                "queue_pending": self.queue.pending(),
+                "queue_active": self.queue.active_repo(),
+                "model": model}
 
     # ---- logging --------------------------------------------------------
     def _log_search(self, rid, req, results, secs):

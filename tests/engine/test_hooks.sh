@@ -26,7 +26,7 @@ registry.enable(Path('$REPO'))
 "
 ERR=$(echo "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
       | "$ROOT/hooks/session_start.sh" 2>&1 >/dev/null) || fail "hook non-zero"
-echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning"
+echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning, got: $ERR"
 
 # Test 3: registered repo, venv.ok faked -> emits additionalContext JSON
 # (venv_ok() also requires the venv interpreter to exist, so fake that too)
@@ -77,5 +77,47 @@ grep -qE "session_pid=$$\$" "$TMP/err6.log" \
 # Test 4: session_end on unregistered repo -> silent success
 echo "{\"session_id\":\"s1\",\"cwd\":\"$TMP\"}" \
     | "$ROOT/hooks/session_end.sh" || fail "session_end non-zero"
+
+# Test 7: hooks.json must declare every hook in exec form (an "args" array).
+# Claude Code runs a shell-form hook through `sh -c`; where sh does not exec
+# its last command (dash: Ubuntu, WSL2) the hook's $PPID is then that
+# transient sh, the watch is registered under a pid that is already gone,
+# and the daemon prunes it within a minute. In exec form Claude Code spawns
+# the script directly, so $PPID is the long-lived Claude process. Each script
+# must also be directly executable for that: executable bit and a shebang.
+python3 - "$ROOT" <<'PYEOF' || fail "hooks.json is not exec form, or a hook script is not executable"
+import json, os, sys
+root = sys.argv[1]
+cfg = json.load(open(os.path.join(root, "hooks", "hooks.json")))
+entries = [h for groups in cfg["hooks"].values() for g in groups
+           for h in g["hooks"]]
+assert len(entries) >= 2, entries
+for h in entries:
+    assert isinstance(h.get("args"), list), f"shell-form hook: {h}"
+    script = h["command"].replace("${CLAUDE_PLUGIN_ROOT}", root)
+    assert os.access(script, os.X_OK), f"not executable: {script}"
+    with open(script, "rb") as f:
+        assert f.read(2) == b"#!", f"no shebang: {script}"
+PYEOF
+
+# Test 8: the failure Test 7 guards against, shown on this machine. Run the
+# hook the way the shell form does (`sh -c <path>`). Where sh does not exec,
+# the pid the hook would register is NOT this test's pid, unlike the direct
+# (exec form) call of Test 5. Where sh does exec (bash as sh, macOS) the two
+# forms agree and there is nothing to show.
+printf '#!/bin/sh\necho "$PPID"\n' > "$TMP/ppid.sh" && chmod +x "$TMP/ppid.sh"
+sh -c "$TMP/ppid.sh" > "$TMP/probe.out"
+if [ "$(cat "$TMP/probe.out")" != "$$" ]; then
+    CODE_SEARCH_SKIP_DAEMON=1 sh -c "$ROOT/hooks/session_start.sh" \
+        <<< "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
+        2>"$TMP/err8.log" >/dev/null
+    grep -qE "session_pid=[0-9]+\$" "$TMP/err8.log" \
+        || fail "shell-form run logged no session pid: $(cat "$TMP/err8.log")"
+    if grep -qE "session_pid=$$\$" "$TMP/err8.log"; then
+        fail "expected the shell form to see a transient sh pid, not $$"
+    fi
+else
+    echo "note: sh execs its command here; shell and exec form agree"
+fi
 
 echo "ALL HOOK TESTS PASSED"

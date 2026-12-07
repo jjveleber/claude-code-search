@@ -609,3 +609,154 @@ def test_restore_watches_on_startup(monkeypatch, tmp_path):
         except OSError:
             pass
         proc.wait(timeout=15)
+
+
+def test_status_reports_model_state_and_device(monkeypatch, tmp_path):
+    """`doctor` reads the device the model actually loaded on from status."""
+    from engine import daemon as daemon_mod
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    d = daemon_mod.Daemon()
+
+    def model():
+        m = d.cmd_status({})["model"]
+        return {k: m[k] for k in m if k in ("state", "device", "name", "error")}
+    try:
+        assert model() == {"state": "not_loaded"}
+        with d.lock:
+            d.model_loading = True
+        assert model() == {"state": "loading"}
+        with d.lock:
+            d.model_loading = False
+            d.model_error = "OSError: no network"
+        assert model() == {"state": "error", "error": "OSError: no network"}
+        with d.lock:
+            d.model_error = None
+            d.model_device = {"device": "cuda:0", "name": "Some GPU"}
+        d.model_ready.set()
+        assert model() == {"state": "ready", "device": "cuda:0",
+                           "name": "Some GPU"}
+    finally:
+        d.queue.stop()
+
+
+def test_status_reports_the_daemons_own_model_cache(monkeypatch, tmp_path):
+    """The daemon answers for its own environment: doctor must not guess the
+    cache location from the CLI's."""
+    from engine import daemon as daemon_mod, offline
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    d = daemon_mod.Daemon()
+    try:
+        m = d.cmd_status({})["model"]
+        assert m["model"] == "nomic-ai/CodeRankEmbed"
+        assert m["revision"] == offline.MODEL_REVISIONS[m["model"]]
+        assert m["hub_cache"] == str(tmp_path / "hub")
+        assert m["cached"] is False and m["offline"] is False
+        snap = offline.model_cache_dir() / "snapshots" / m["revision"]
+        for f in offline._MODEL_FILES:
+            (snap / f).parent.mkdir(parents=True, exist_ok=True)
+            (snap / f).write_text("x")
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+        m = d.cmd_status({})["model"]
+        assert m["cached"] is True and m["offline"] is True
+    finally:
+        d.queue.stop()
+
+
+def test_search_reports_model_error_even_though_it_retries(monkeypatch, tmp_path):
+    """Every search asks for the model again, and a new attempt clears the
+    last error. The search must read the error first, or it would answer
+    'warming' forever after a failed load."""
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    registry.enable(repo)
+    d = daemon_mod.Daemon()
+    retries = []
+
+    def ensure():   # what the real one does on a new attempt
+        retries.append(1)
+        with d.lock:
+            d.model_error = None
+            d.model_loading = True
+    monkeypatch.setattr(d, "_ensure_model_async", ensure)
+    with d.lock:
+        d.model_error = "OSError: no network"
+    try:
+        resp = d.cmd_search({"repo": str(repo), "query": "x"})
+        assert resp["status"] == "index_error"
+        assert "OSError: no network" in resp["error"]
+        assert retries == [1]            # the next demand still retries
+        # while that retry is loading, the answer is "warming" again
+        assert d.cmd_search({"repo": str(repo), "query": "x"})["status"] \
+            == "warming"
+    finally:
+        d.queue.stop()
+
+
+def test_search_with_no_log_is_not_written_to_usage_log(monkeypatch, tmp_path):
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+
+    class FakeIndex:
+        def count(self): return 1
+        def search(self, *a, **k): return []
+    d.indexes[reg.repo_id] = FakeIndex()
+    log = paths.logs_dir() / "search_usage.jsonl"
+    try:
+        req = {"repo": str(repo), "query": "x"}
+        assert d.cmd_search(dict(req, no_log=True))["ok"]
+        assert not log.exists()
+        assert d.cmd_search(req)["ok"]
+        assert len(log.read_text().splitlines()) == 1
+    finally:
+        d.queue.stop()
+
+
+def test_load_model_cmd_starts_the_load(monkeypatch, tmp_path):
+    from engine import daemon as daemon_mod
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    d = daemon_mod.Daemon()
+    called = []
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: called.append(1))
+    try:
+        assert d.handle({"cmd": "load_model"}) == {"ok": True}
+        assert called == [1]
+    finally:
+        d.queue.stop()
+
+
+def test_status_reports_observer_alive(monkeypatch, tmp_path):
+    from engine import daemon as daemon_mod, registry
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    d = daemon_mod.Daemon()
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: None)
+    monkeypatch.setattr(d, "_queue_index", lambda *a, **k: None)
+    try:
+        d.cmd_watch({"repo": str(repo), "session_pid": os.getpid()})
+        obs = d.cmd_status({})["watched"][reg.repo_id]["observer"]
+        assert obs["alive"] is True and "Observer" in obs["kind"]
+    finally:
+        d.cmd_unwatch_all({"repo": str(repo)})
+        d.queue.stop()
+
+
+def test_loaded_model_records_its_device(daemon):
+    """Real load: status must name the device the model is on."""
+    _req({"cmd": "load_model"})
+    deadline = time.time() + 300
+    while True:
+        model = _req({"cmd": "status"})["model"]
+        if model["state"] == "ready" or time.time() > deadline:
+            break
+        assert model["state"] != "error", model
+        time.sleep(1.0)
+    assert model["state"] == "ready"
+    assert model["device"].split(":")[0] in ("cpu", "cuda", "mps")

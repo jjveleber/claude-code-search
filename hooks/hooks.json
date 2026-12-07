@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh"
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh",
+            "args": []
           }
         ]
       }
@@ -17,7 +18,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_end.sh"
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session_end.sh",
+            "args": []
           }
         ]
       }

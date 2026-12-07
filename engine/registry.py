@@ -1,4 +1,6 @@
 """Central registry of enabled repos/worktrees. Stdlib only."""
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json

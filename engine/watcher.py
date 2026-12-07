@@ -193,6 +193,11 @@ class RepoWatch:
         if any(p not in ignored for p in batch):
             self._on_change()
 
+    def describe(self) -> dict:
+        """Observer kind and liveness, for `status` and `doctor`."""
+        return {"kind": type(self._observer).__name__,
+                "alive": self._observer.is_alive()}
+
     def stop(self):
         with self._lock:
             self._stopped = True
