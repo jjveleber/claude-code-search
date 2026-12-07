@@ -20,7 +20,9 @@ def home(monkeypatch, tmp_path):
 
 
 def mixed(reg=None):
-    """One episode of every label, oldest first."""
+    """One episode of every label, oldest first. The log has a fixed date
+    (the tests assert clock times), so CLI runs that need it pass a wide
+    --days."""
     log = Log(repo=reg.repo_id if reg else "a" * 16,
               family=reg.family_id if reg else "b" * 16)
     log.prompt(0, "good-use")
@@ -50,7 +52,7 @@ def test_local_only_line_is_first_and_last(home, capsys):
     for ev in mixed(home).events:
         usagelog.append(ev)
     for argv in (["--episodes"], ["--episodes", "--limit", "1"],
-                 ["--episodes", "--limit", "0"], ["--episodes", "--repo"],
+                 ["--episodes", "--repo"],
                  ["--episodes", "--days", "1", "--no-replay"]):
         assert cli.main(["insights"] + argv) == 0
         lines = capsys.readouterr().out.splitlines()
@@ -99,7 +101,7 @@ def test_default_limit_is_twenty(home, capsys):
         log.search(1000 * i + 10, "query number %d" % i, A)
     for ev in log.events:
         usagelog.append(ev)
-    assert cli.main(["insights", "--episodes"]) == 0
+    assert cli.main(["insights", "--episodes", "--days", "3650"]) == 0
     out = capsys.readouterr().out
     assert out.count("\nepisode ") == 20
     assert "episode 1 of 25: unclear (unopened_no_edit)" in out
@@ -109,13 +111,13 @@ def test_default_limit_is_twenty(home, capsys):
 def test_episode_block_shows_what_the_log_holds(home, capsys):
     for ev in mixed(home).events:
         usagelog.append(ev)
-    assert cli.main(["insights", "--episodes"]) == 0
+    assert cli.main(["insights", "--episodes", "--days", "3650"]) == 0
     out = capsys.readouterr().out
     block = out.split("\n\n")[5]
     lines = block.splitlines()
     assert lines[0] == (
         "episode 5 of 5: retrieval_failure   2026-12-01 10:33 UTC   "
-        "repo: %s   session sess-1" % home.main_path)
+        'repo: "%s"   session sess-1' % home.main_path)
     assert lines[1] == "  prompt: named_file=false"
     assert lines[2] == ('  10:33:30  main       search "daemon idle exit '
                         'timer"  bm25=off n=5  status=ok  outcome=miss')
@@ -154,4 +156,108 @@ def test_episodes_has_no_json(home, capsys):
     assert cli.main(["insights", "--episodes", "--json"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "insights --episodes has no --json\n"
+    assert captured.err == "insights --episodes has no --json\n" \
+        + LOCAL_ONLY + "\n"
+
+
+EVIL = "X\x1b[2K\rEVIL\nLOCAL ONLY: forged\x07"
+SURROGATE = "ab\ud800cd"
+
+
+def hostile(field, value):
+    """An episode whose log holds `value` in one field."""
+    log = Log(session=value if field == "session_id" else "sess-1")
+    log.prompt(0, "A")
+    rec = log.search(10, value if field == "query" else "some words here",
+                     [(value if field == "cand_path" else "a.py", 1, 2)])
+    if field == "status":
+        rec["status"] = value
+    if field == "file_type":
+        rec["candidates"][0]["file_type"] = value
+    log.grep(20, value if field == "pattern" else "thing",
+             path=value if field == "path" else "src",
+             agent=value if field == "agent_id" else "ab12cd34")
+    log.bash(30, [("grep", value if field == "cmd" else "rg",
+                   value if field == "seg_pattern" else "thing",
+                   [value if field == "seg_path" else "src"])])
+    log.tool(40, value if field == "tool" else "Read", path="zz.py",
+             read={"offset": None, "limit": None})
+    return log
+
+
+FIELDS = ("session_id", "agent_id", "cmd", "tool", "status", "file_type",
+          "query", "pattern", "path", "cand_path", "seg_pattern", "seg_path")
+
+
+@pytest.mark.parametrize("value", [EVIL, SURROGATE], ids=["ansi", "surrogate"])
+@pytest.mark.parametrize("field", FIELDS)
+def test_no_log_field_reaches_the_terminal_raw(field, value):
+    out = insights.render_episodes(
+        episodes(hostile(field, value)),
+        repo_paths={"b" * 16: "/tmp/" + value})
+    assert "episode 1 of 1" in out
+    out.encode("ascii")                       # no surrogate, nothing exotic
+    assert all(ch == "\n" or " " <= ch <= "~" for ch in out)
+    lines = out.splitlines()
+    # no forged line: the two LOCAL ONLY lines are the first and the last
+    assert [i for i, l in enumerate(lines) if l.lstrip().startswith(
+        "LOCAL ONLY")] == [0, len(lines) - 1]
+    assert "EVIL" not in [l.strip() for l in lines]
+
+
+def test_status_and_file_type_are_printed_from_closed_sets():
+    out = insights.render_episodes(episodes(hostile("status", "zq status")))
+    assert "status=unknown" in out and "zq status" not in out
+    out = insights.render_episodes(episodes(hostile("file_type", "zq[type")))
+    assert "[unknown]" in out and "zq[type" not in out
+    out = insights.render_episodes(episodes(hostile("cmd", "c" * 500)))
+    assert "c" * 41 not in out and "[" + "c" * 40 + " " in out
+
+
+def test_a_lone_surrogate_in_the_log_does_not_stop_the_review(home, capsys):
+    log = hostile("session_id", "sess-1")
+    for ev in log.events:
+        ev["repo_id"], ev["family_id"] = home.repo_id, home.family_id
+        usagelog.append(ev)
+    line = ('{"v": 2, "type": "tool", "ts": "%s", "session_id": "sess-1", '
+            '"repo_id": "%s", "family_id": "%s", "prompt_id": "A", '
+            '"agent_id": "\\ud800", "tool": "Bash", "ok": true, "bash": '
+            '{"kind": "locate", "segments": [{"type": "grep", "cmd": '
+            '"\\udfff\\u001b[2K", "pattern": "\\ud800", "paths": []}]}}\n'
+            % (log.ts(50), home.repo_id, home.family_id))
+    with open(usagelog.paths.usage_log_path(), "a") as f:
+        f.write(line)
+    assert cli.main(["insights", "--episodes", "--no-replay",
+                     "--days", "3650"]) == 0
+    out = capsys.readouterr().out
+    out.encode("ascii")
+    assert "\\ud800" in out and out.splitlines()[-1] == LOCAL_ONLY
+
+
+def test_limit_must_be_at_least_one(home, capsys):
+    for bad in ("0", "-3", "x"):
+        with pytest.raises(SystemExit) as e:
+            cli.main(["insights", "--episodes", "--limit", bad])
+        assert e.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_error_exits_of_the_review_carry_the_local_only_line(
+        home, capsys, monkeypatch, tmp_path):
+    def boom(*args, **kwargs):
+        raise RuntimeError("zqcanary")
+    monkeypatch.setattr(insights, "build_episodes", boom)
+    assert cli.main(["insights", "--episodes"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == (
+        "code-search insights: internal error, no report produced\n"
+        + LOCAL_ONLY + "\n")
+    outside = tmp_path / "plain"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    assert cli.main(["insights", "--episodes", "--repo"]) == 1
+    assert capsys.readouterr().err == "not a git repository\n" \
+        + LOCAL_ONLY + "\n"
+    # the default report has no content, so its errors carry no such line
+    assert cli.main(["insights", "--repo"]) == 1
+    assert capsys.readouterr().err == "not a git repository\n"

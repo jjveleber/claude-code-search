@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,7 +21,8 @@ from engine import usagelog
 COLLECTION_NAME = "project_code"
 RRF_K = 60
 CHROMA_MAX_BATCH = 5000
-REPLAY_BM25_MAX_CHUNKS = 50000   # replay builds no in-memory BM25 above this
+REPLAY_BM25_MAX_CHUNKS = 20000   # replay builds no in-memory BM25 above this
+REPLAY_BM25_IDLE_S = 60          # the replay BM25 is dropped this long after its last use
 _DOC_LANGS = frozenset({"restructuredtext", "markdown"})
 
 
@@ -142,7 +144,13 @@ class RepoIndex:
         self._bm25 = None          # (BM25Okapi, id_list) or None
         self._bm25_loaded = False
         self._bm25_lock = threading.Lock()
-        self._replay_bm25 = None   # in-memory BM25 for replay only
+        # In-memory BM25 for replay only, under a lock of its own: a replay
+        # build never holds _bm25_lock, so a live search and
+        # invalidate_caches() never wait for it.
+        self._replay_lock = threading.Lock()
+        self._replay_bm25 = None
+        self._replay_gen = 0       # bumped by invalidate_caches()
+        self._replay_used = 0.0    # time.monotonic() of the last replay use
 
     # -- plumbing -------------------------------------------------------
     def _chroma(self):
@@ -167,7 +175,16 @@ class RepoIndex:
         with self._bm25_lock:   # same lock as _load_bm25: no torn interleave
             self._bm25 = None
             self._bm25_loaded = False
+        with self._replay_lock:
             self._replay_bm25 = None
+            self._replay_gen += 1   # a build in flight must not publish
+
+    def drop_idle_replay_bm25(self, idle_s=REPLAY_BM25_IDLE_S):
+        """Free the replay BM25 once no replay has used it for `idle_s`."""
+        with self._replay_lock:
+            if self._replay_bm25 is not None \
+                    and time.monotonic() - self._replay_used >= idle_s:
+                self._replay_bm25 = None
 
     def close(self):
         # Really close chromadb, not just drop the reference: it caches one
@@ -432,20 +449,29 @@ class RepoIndex:
     def _load_replay_bm25(self, collection):
         """BM25 over the collection's stored documents, for replay when no
         bm25_corpus.json exists. Memory only: nothing is written, and the
-        cache a real search uses (_bm25) is never touched."""
-        with self._bm25_lock:
-            if self._replay_bm25 is None:
-                if collection.count() > REPLAY_BM25_MAX_CHUNKS:
-                    raise ReplayBM25Unavailable("index too large")
-                try:
-                    from rank_bm25 import BM25Okapi
-                except ImportError as e:
-                    raise ReplayBM25Unavailable(str(e))
-                got = collection.get(include=["documents"])
-                self._replay_bm25 = (BM25Okapi(
-                    [_tokenize_for_bm25(d or "") for d in got["documents"]]),
-                    got["ids"])
-            return self._replay_bm25
+        cache a real search uses (_bm25) is never touched. The build runs
+        outside every lock and is published only if no invalidate_caches()
+        came in between."""
+        with self._replay_lock:
+            if self._replay_bm25 is not None:
+                self._replay_used = time.monotonic()
+                return self._replay_bm25
+            gen = self._replay_gen
+        if collection.count() > REPLAY_BM25_MAX_CHUNKS:
+            raise ReplayBM25Unavailable("index too large")
+        try:
+            from rank_bm25 import BM25Okapi
+        except ImportError as e:
+            raise ReplayBM25Unavailable(str(e))
+        got = collection.get(include=["documents"])
+        built = (BM25Okapi(
+            [_tokenize_for_bm25(d or "") for d in got["documents"]]),
+            got["ids"])
+        with self._replay_lock:
+            if self._replay_gen == gen:
+                self._replay_bm25 = built
+                self._replay_used = time.monotonic()
+        return built
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
                trace=None, replay_bm25=False, bm25_weight=1.0):

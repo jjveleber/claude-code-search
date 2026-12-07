@@ -13,11 +13,13 @@ WARM_DEADLINE = 600.0    # waiting for the model and the index
 
 
 def ranked_files(candidates):
-    """Ranked file paths from the daemon's replay candidates: paths in rank
-    order (relevance order, not the printed MATCH order), each file once."""
+    """Ranked file paths from the daemon's replay candidates: paths of the
+    returned chunks in rank order (relevance order, not the printed MATCH
+    order), each file once. Candidates that a search would not have printed
+    are left out: nobody can open a file that was never shown."""
     paths = []
     for c in sorted(candidates, key=lambda c: c["rank"]):
-        if c["path"] not in paths:
+        if c.get("returned") is True and c["path"] not in paths:
             paths.append(c["path"])
     return paths
 

@@ -332,3 +332,59 @@ def test_read_events_survives_a_deeply_nested_line(home):
 ])
 def test_scrub_query(query, expected):
     assert usagelog.scrub_query(query) == expected
+
+
+# ---- the read path (review round of step 10) ---------------------------------
+def test_read_events_creates_no_directory_and_no_lock(monkeypatch, tmp_path):
+    h = tmp_path / "fresh"
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(h))
+    assert usagelog.read_events() == ([], 0)
+    assert usagelog.read_events(30) == ([], 0)
+    assert not h.exists()
+    h.mkdir()
+    assert usagelog.read_events() == ([], 0)
+    assert list(h.iterdir()) == []
+
+
+def test_read_events_reads_without_the_lock_file(home):
+    usagelog.append(_ev(1))
+    paths.usage_lock_path().unlink()
+    events, skipped = usagelog.read_events()
+    assert [e["n"] for e in events] == [1] and skipped == 0
+    assert not paths.usage_lock_path().exists()
+
+
+def test_read_events_says_when_a_log_is_there_but_unreadable(home):
+    usagelog.append(_ev(1))
+    log = paths.usage_log_path()
+    kept = log.read_bytes()
+    log.unlink()
+    log.mkdir()
+    with pytest.raises(usagelog.LogUnreadable):
+        usagelog.read_events()
+    log.rmdir()
+    log.write_bytes(kept)
+    rotated = log.with_name(log.name + ".1")
+    rotated.mkdir()                           # a rotated file counts too
+    with pytest.raises(usagelog.LogUnreadable):
+        usagelog.read_events()
+    rotated.rmdir()
+    if os.geteuid() != 0:                     # root reads through mode 000
+        log.chmod(0)
+        try:
+            with pytest.raises(usagelog.LogUnreadable):
+                usagelog.read_events()
+        finally:
+            log.chmod(0o600)
+    assert [e["n"] for e in usagelog.read_events()[0]] == [1]
+
+
+@pytest.mark.parametrize("days", [36500, 36501, 1000000, 10 ** 20, 0, -5])
+def test_read_events_clamps_days(home, days):
+    """A huge value used to overflow the date arithmetic."""
+    usagelog.append(_ev(1, ts="2001-01-01T00:00:00.000Z"))
+    usagelog.append(_ev(2))
+    events, _ = usagelog.read_events(days)
+    assert (1 in [e["n"] for e in events]) == (days > 0)
+    if days > 0:
+        assert [e["n"] for e in events] == [1, 2]

@@ -502,17 +502,32 @@ def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
     events.grep(20, "thing")
     for ev in events.events:
         assert usagelog.append(ev)
+    # A reader must not need the writers' lock file, nor make one.
+    (home / "logs" / "usage.lock").unlink()
 
     def tree():
         return sorted((str(p.relative_to(home)), p.stat().st_size)
-                      for p in home.rglob("*") if p.is_file())
+                      for p in home.rglob("*"))
     before = tree()
-    # not bin/code-search: the launcher sets PYTHONPATH itself, which would
-    # leave the tripwire out of the process
-    r = subprocess.run([sys.executable, "-m", "engine.cli", *argv], cwd=repo,
+    # The real launcher sets PYTHONPATH itself, so the tripwire comes in
+    # through the `python3` it finds on PATH: a wrapper that adds the
+    # tripwire directory and runs the interpreter of this test run.
+    block_dir = env["PYTHONPATH"].split(os.pathsep)[0]
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python3").write_text(
+        '#!/bin/sh\nPYTHONPATH="%s:$PYTHONPATH" exec "%s" "$@"\n'
+        % (block_dir, sys.executable))
+    (shim / "python3").chmod(0o755)
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+    # the fixture log has a fixed date: a wide window keeps it in view
+    r = subprocess.run([str(ROOT / "bin" / "code-search"), *argv,
+                        "--days", "3650"], cwd=repo,
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert r.stderr == ""
+    assert "1 searches" in r.stdout or '"searches": 1' in r.stdout \
+        or "episode 1 of 1" in r.stdout, r.stdout
     assert "LOADED" in log.read_text(), "tripwire was not in the CLI process"
     assert _blocked(log) == []
     # no daemon was started, and nothing was written under the home

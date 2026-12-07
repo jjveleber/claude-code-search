@@ -2,6 +2,8 @@
 
 Two-layer evaluation for `claude-code-search`.
 
+**What works today: the unit eval only.** The integration eval below (`prepare`, `next-task`, `analyze`, the session hooks) was written for the per-repo install and is broken since the central install: `eval/session.py`, `eval/hooks/capture_session.py` and `eval/repo.py` still look for the deleted `search_code.py`, `index_project.py` and `watch_index.py` (see the BROKEN comments in those files). Its instructions are kept for when it is repaired.
+
 ## Quick Start
 
 ### Unit eval (no Claude needed)
@@ -9,7 +11,8 @@ Tests search quality against known expected files.
 
 ```bash
 # The repo under test must be enabled and indexed (run `code-search enable` in it).
-# Results come from the search daemon, in relevance order.
+# Results come from the search daemon, in relevance order. Only the chunks a
+# search would print (the returned ones) are scored.
 python3 eval/eval.py unit
 python3 eval/eval.py unit --benchmark eval/benchmarks/cpython.json --repo-path /path/to/cpython
 ```

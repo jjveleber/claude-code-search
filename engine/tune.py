@@ -441,23 +441,10 @@ def _reset(root, r) -> int:
     return 0
 
 
-def _read_events(days):
-    """The log's events. With no log there is nothing to read, and nothing
-    is created: opening the log's lock file would create it."""
-    from engine import paths, usagelog
-    log = paths.usage_log_path()
-    try:
-        if not any(log.parent.glob(log.name + "*")):
-            return []
-    except OSError:
-        return []
-    return usagelog.read_events(days)[0]
-
-
 def run(args) -> int:
     """Body of `code-search tune`. The caller wraps it: any exception
     becomes one fixed sentence, because a traceback could quote the log."""
-    from engine import registry, repoident
+    from engine import registry, repoident, usagelog
     if not 1 <= args.days <= MAX_DAYS:
         print(_T["days"].format(max=MAX_DAYS), file=sys.stderr)
         return 2
@@ -473,7 +460,7 @@ def run(args) -> int:
     r.bm25 = r.bm25 is True
     if args.reset:
         return _reset(root, r)
-    events = _read_events(args.days)
+    events, _skipped = usagelog.read_events(args.days)
     tasks = insights.join_searches(insights.build_tasks(events), events)
     episodes = insights.build_episodes(tasks)
     items, dropped, excluded = build_benchmark(episodes, r.family_id, root)
