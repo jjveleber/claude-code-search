@@ -222,3 +222,42 @@ def test_close_during_index_is_deferred_until_it_finishes(tmp_path):
     assert ri.count() == 1               # data persisted; reopens cleanly
     ri.close()
     assert ri._client is None
+
+
+def test_reuse_after_close_does_not_leak_the_client(tmp_path):
+    # prune closes a RepoIndex before its queued job ever opened it; the job
+    # then indexes on the dropped object. That late open must close itself,
+    # or chromadb keeps the path cached and a later purge is not real.
+    import shutil
+    from engine import repo_index
+
+    idx = tmp_path / "idx"
+    orphan = repo_index.RepoIndex(tmp_path, idx)
+    orphan.close()                           # prune: nothing open yet
+    with orphan._in_use():                   # the job runs afterwards
+        col = orphan._chroma().get_or_create_collection(
+            repo_index.COLLECTION_NAME)
+        col.add(ids=["a"], documents=["x"], embeddings=[[0.1, 0.2, 0.3]])
+    assert orphan.is_closed()
+
+    shutil.rmtree(idx)                       # purge
+    fresh = repo_index.RepoIndex(tmp_path, idx)
+    assert fresh.count() == 0
+    col = fresh._chroma().get_or_create_collection(repo_index.COLLECTION_NAME)
+    col.add(ids=["b"], documents=["y"], embeddings=[[0.1, 0.2, 0.3]])
+    assert (idx / "chroma.sqlite3").exists()
+    fresh.close()
+
+
+def test_index_search_count_hold_the_index_open(tmp_path, monkeypatch):
+    # The deferred close only protects calls that register as users.
+    from engine import repo_index
+
+    ri = repo_index.RepoIndex(tmp_path, tmp_path / "idx")
+    seen = []
+    monkeypatch.setattr(ri, "_index", lambda *a: seen.append(ri._users))
+    monkeypatch.setattr(ri, "_search", lambda *a: seen.append(ri._users))
+    ri.index()
+    ri.search("q")
+    assert seen == [1, 1]
+    assert ri._users == 0

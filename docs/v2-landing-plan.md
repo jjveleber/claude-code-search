@@ -121,7 +121,14 @@ then fix this file.
 ## Progress
 
 Phase A: land and harden
-- [ ] 1. Real run on WSL2
+- [x] 1. Real run on WSL2. Six real failures found and fixed with tests (commit `b394463`):
+  default python3 was 3.14 (no tree-sitter-languages wheel), stale venv installed over,
+  unpinned transformers broke CodeRankEmbed, unlocked chroma client creation
+  (KeyError on first index), `RepoIndex.close()` never closed chromadb (ghost index after
+  purge), daemon closed an index mid-build after a bare `enable`. Device was `cpu`
+  (confirms step 6); first index of this repo took 167 s on CPU. The v1 `.venv` still has
+  working `torch 2.11.0+rocm7.2` on the RX 7900 XT. Migration edits `.gitignore` even
+  when tracked (accepted here: the lines were v1's own).
 - [ ] 2. Merge PR #46 into `feature/central-install`
 - [ ] 3. Merge PR #27 into `main`
 - [ ] 4. Local-only guarantee (parallel with 5, 6, 7)

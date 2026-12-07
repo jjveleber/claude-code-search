@@ -346,6 +346,8 @@ def test_unwatch_all_stops_and_closes_whole_family(monkeypatch, tmp_path):
             self.closed = False
         def close(self):
             self.closed = True
+        def is_closed(self):
+            return self.closed
 
     w_a, w_b = FakeWatch(), FakeWatch()
     ri_a, ri_b = FakeRI(), FakeRI()
@@ -389,6 +391,8 @@ def test_unwatch_all_drains_active_index_job_before_closing(monkeypatch, tmp_pat
             self.closed_at = None
         def close(self):
             self.closed_at = time.time()
+        def is_closed(self):
+            return self.closed_at is not None
 
     fake_watch = FakeWatch()
     fake_ri = FakeRI()

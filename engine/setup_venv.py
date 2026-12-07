@@ -5,6 +5,7 @@ import hashlib
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from engine import paths
@@ -12,9 +13,10 @@ from engine import paths
 REQUIREMENTS = Path(__file__).with_name("requirements.txt")
 
 
-# tree-sitter-languages publishes wheels for these CPython versions only. A
-# newer default python3 (Homebrew, rolling distros) cannot install it.
-MIN_PY, MAX_PY = (3, 9), (3, 12)
+# tree-sitter-languages publishes no wheels past 3.12, so a newer default
+# python3 (Homebrew, rolling distros) cannot install it. The pinned
+# transformers and sentence-transformers need 3.10 or newer.
+MIN_PY, MAX_PY = (3, 10), (3, 12)
 
 
 def _supported(version) -> bool:
@@ -45,6 +47,37 @@ def _pick_python():
     return None
 
 
+DAEMON_STOP_WAIT = 20.0
+
+
+def _daemon_lock_free() -> bool:
+    try:
+        with open(paths.pid_path()) as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _stop_daemon() -> bool:
+    """Stop a daemon running out of the venv about to be replaced. It would
+    otherwise import from a half-deleted venv and keep serving the old
+    packages after the rebuild. The next client call starts a fresh one."""
+    from engine import client
+    try:
+        client.request({"cmd": "shutdown"}, timeout=5.0)
+    except client.DaemonUnavailable:
+        pass
+    deadline = time.time() + DAEMON_STOP_WAIT
+    while not _daemon_lock_free():
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def _req_hash() -> str:
     return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
 
@@ -70,22 +103,31 @@ def main() -> int:
             print("venv already up to date")
             return 0
         vdir = paths.venv_dir()
-        if vdir.exists():
+        # Find the interpreter before removing anything: with none available
+        # the user keeps whatever venv they have.
+        py = _pick_python()
+        if py is None:
+            print("No supported Python found. code-search needs Python "
+                  f"{MIN_PY[0]}.{MIN_PY[1]} to {MAX_PY[0]}.{MAX_PY[1]} "
+                  "(for example python3.12) on PATH.", file=sys.stderr)
+            return 1
+        if vdir.is_symlink() or vdir.exists():
             # Not ok, so it is half-built, built by an interpreter pip cannot
             # use, or built for older requirements. Installing over it leaves
             # stale packages behind (an orphaned `kernels` from a newer
             # transformers broke model load), so always rebuild from scratch.
-            print(f"Removing stale venv at {vdir} ...")
-            shutil.rmtree(vdir)
-        if not paths.venv_python().exists():
-            py = _pick_python()
-            if py is None:
-                print("No supported Python found. code-search needs Python "
-                      f"{MIN_PY[0]}.{MIN_PY[1]} to {MAX_PY[0]}.{MAX_PY[1]} "
-                      "(for example python3.12) on PATH.", file=sys.stderr)
+            if not _stop_daemon():
+                print("The code-search daemon is still busy (indexing?) and "
+                      "uses the venv that must be rebuilt. Re-run "
+                      "'code-search setup' when it is idle.", file=sys.stderr)
                 return 1
-            print(f"Creating venv at {vdir} with {py} ...")
-            subprocess.run([py, "-m", "venv", str(vdir)], check=True)
+            print(f"Removing stale venv at {vdir} ...")
+            if vdir.is_symlink():
+                vdir.unlink()       # never follow a link into someone's venv
+            else:
+                shutil.rmtree(vdir)
+        print(f"Creating venv at {vdir} with {py} ...")
+        subprocess.run([py, "-m", "venv", str(vdir)], check=True)
         print("Installing dependencies (this downloads torch — several GB "
               "on first run) ...")
         r = subprocess.run([str(vdir / "bin" / "pip"), "install", "-r",

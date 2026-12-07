@@ -290,6 +290,17 @@ class Daemon:
         for ri in to_close:
             if ri:
                 ri.close()
+        # close() is deferred while a search is still running on the index.
+        # The CLI deletes the index dir as soon as we report ok, so wait
+        # (bounded) until chromadb has really let go of every one.
+        close_deadline = time.time() + 30
+        for ri in to_close:
+            while ri and not ri.is_closed() and time.time() < close_deadline:
+                time.sleep(0.05)
+            if ri and not ri.is_closed():
+                print("[unwatch_all] index still in use; purge withheld",
+                      flush=True)
+                drained = False
         return {"ok": drained}
 
     def cmd_search(self, req):

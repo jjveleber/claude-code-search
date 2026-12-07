@@ -3,7 +3,13 @@ import subprocess
 
 import pytest
 
+import fcntl
+import sys
+
 from engine import paths, setup_venv
+
+_REAL_PICK_PYTHON = setup_venv._pick_python
+_REAL_PY_VERSION = setup_venv._py_version
 
 
 @pytest.fixture(autouse=True)
@@ -108,14 +114,15 @@ def test_main_skips_build_when_already_ok(monkeypatch, capsys):
 # --- interpreter selection: tree-sitter-languages has no wheels past 3.12 ---
 
 def test_supported_range():
-    assert setup_venv._supported((3, 9)) and setup_venv._supported((3, 12))
-    assert not setup_venv._supported((3, 8))
+    assert setup_venv._supported((3, 10)) and setup_venv._supported((3, 12))
+    # pinned transformers / sentence-transformers require >= 3.10
+    assert not setup_venv._supported((3, 9))
     assert not setup_venv._supported((3, 13))
     assert not setup_venv._supported(None)
 
 
 def test_pick_python_falls_back_to_supported_on_path(monkeypatch):
-    monkeypatch.undo()
+    monkeypatch.setattr(setup_venv, "_pick_python", _REAL_PICK_PYTHON)
     monkeypatch.setattr(setup_venv.sys, "version_info", (3, 14, 0))
     monkeypatch.setattr(setup_venv.shutil, "which",
                         lambda n: "/x/python3.11" if n == "python3.11" else None)
@@ -123,8 +130,28 @@ def test_pick_python_falls_back_to_supported_on_path(monkeypatch):
     assert setup_venv._pick_python() == "/x/python3.11"
 
 
+def test_pick_python_skips_too_old_running_interpreter(monkeypatch):
+    monkeypatch.setattr(setup_venv, "_pick_python", _REAL_PICK_PYTHON)
+    monkeypatch.setattr(setup_venv.sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(setup_venv.shutil, "which",
+                        lambda n: "/x/python3.12" if n == "python3.12" else None)
+    assert setup_venv._pick_python() == "/x/python3.12"
+
+
+def test_pick_python_prefers_supported_running_interpreter(monkeypatch):
+    monkeypatch.setattr(setup_venv, "_pick_python", _REAL_PICK_PYTHON)
+    monkeypatch.setattr(setup_venv.sys, "version_info", (3, 12, 3))
+    assert setup_venv._pick_python() == sys.executable
+
+
+def test_py_version_probes_a_real_interpreter(monkeypatch):
+    monkeypatch.setattr(setup_venv, "_py_version", _REAL_PY_VERSION)
+    assert setup_venv._py_version(sys.executable) == tuple(sys.version_info[:2])
+    assert setup_venv._py_version("/nonexistent/python") is None
+
+
 def test_pick_python_none_when_nothing_supported(monkeypatch):
-    monkeypatch.undo()
+    monkeypatch.setattr(setup_venv, "_pick_python", _REAL_PICK_PYTHON)
     monkeypatch.setattr(setup_venv.sys, "version_info", (3, 14, 0))
     monkeypatch.setattr(setup_venv.shutil, "which", lambda n: None)
     assert setup_venv._pick_python() is None
@@ -140,6 +167,46 @@ def test_main_fails_clearly_without_supported_python(monkeypatch, capsys):
     assert setup_venv.main() == 1
     assert "No supported Python" in capsys.readouterr().err
     assert not paths.venv_ok_path().exists()
+
+
+def test_main_keeps_existing_venv_without_supported_python(monkeypatch, capsys):
+    # Nothing to rebuild with: the stale venv must survive, not be deleted
+    # and then left unreplaced.
+    _fake_venv_python()
+    monkeypatch.setattr(setup_venv, "_pick_python", lambda: None)
+    assert setup_venv.main() == 1
+    assert paths.venv_python().exists()
+
+
+def test_main_refuses_to_rebuild_under_a_running_daemon(monkeypatch, capsys):
+    # A daemon holding its pid lock runs out of the venv; deleting it under
+    # the daemon breaks lazy imports and leaves the old packages serving.
+    _fake_venv_python()
+    monkeypatch.setattr(setup_venv, "DAEMON_STOP_WAIT", 0.3)
+    paths.pid_path().write_text("1")
+    with open(paths.pid_path()) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+
+        def boom(*a, **k):
+            raise AssertionError("must not rebuild while the daemon runs")
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        assert setup_venv.main() == 1
+    assert paths.venv_python().exists()
+    assert "daemon is still busy" in capsys.readouterr().err
+
+
+def test_main_unlinks_symlinked_venv_without_touching_target(
+        monkeypatch, tmp_path, capsys):
+    external = tmp_path / "external-venv"
+    (external / "bin").mkdir(parents=True)
+    (external / "bin" / "python3").write_text("#!/bin/sh\n")
+    paths.venv_dir().symlink_to(external)
+    monkeypatch.setattr(subprocess, "run", _fake_run(0))
+    assert setup_venv.main() == 0
+    assert (external / "bin" / "python3").exists()     # target untouched
+    assert not paths.venv_dir().is_symlink()           # replaced by a real venv
+    assert setup_venv.venv_ok() is True
 
 
 def test_main_rebuilds_stale_venv_from_scratch(monkeypatch, capsys):

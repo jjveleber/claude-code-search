@@ -120,6 +120,13 @@ def clone_index(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
+# chromadb keeps one refcounted system per path and creates/releases it
+# without a lock of its own. Serialize every client open and close in this
+# process so a close of one RepoIndex cannot interleave with the open of
+# another on the same path.
+_CHROMA_LOCK = threading.Lock()
+
+
 class RepoIndex:
     def __init__(self, root: Path, index_dir: Path):
         self.root = Path(root).resolve()
@@ -127,7 +134,7 @@ class RepoIndex:
         self._client = None
         self._client_lock = threading.Lock()
         self._users = 0            # index/search/count calls in flight
-        self._close_pending = False
+        self._retired = False      # close() was called; see close()
         self._bm25 = None          # (BM25Okapi, id_list) or None
         self._bm25_loaded = False
         self._bm25_lock = threading.Lock()
@@ -135,15 +142,20 @@ class RepoIndex:
     # -- plumbing -------------------------------------------------------
     def _chroma(self):
         # Locked: a search thread (count) and the index worker reach here
-        # together on a fresh index. Two PersistentClients for one path share
-        # a refcounted chromadb system; the discarded one releases it when
-        # collected and the survivor then fails with KeyError(<index path>).
+        # together on a fresh index, and two PersistentClients built at once
+        # for one path made the first real index fail with
+        # KeyError(<index path>).
         with self._client_lock:
             if self._client is None:
                 self.index_dir.mkdir(parents=True, exist_ok=True)
-                self._client = chromadb.PersistentClient(
-                    path=str(self.index_dir))
+                with _CHROMA_LOCK:
+                    self._client = chromadb.PersistentClient(
+                        path=str(self.index_dir))
             return self._client
+
+    def is_closed(self) -> bool:
+        with self._client_lock:
+            return self._client is None
 
     def invalidate_caches(self):
         with self._bm25_lock:   # same lock as _load_bm25: no torn interleave
@@ -160,9 +172,15 @@ class RepoIndex:
         # RepoIndex as soon as its last session pid is gone (always the case
         # after a bare `code-search enable`), and that must not pull chromadb
         # out from under the first index job still running on it.
+        #
+        # Sticky: once closed, the daemon has dropped this object, but a job
+        # or search that already holds it may still open it again. Every such
+        # use then closes on its way out, or the client (and chromadb's
+        # refcount for the path) would leak and the next purge would not be
+        # real.
         with self._client_lock:
+            self._retired = True
             if self._users:
-                self._close_pending = True
                 client = None
             else:
                 client, self._client = self._client, None
@@ -174,7 +192,8 @@ class RepoIndex:
         if client is None:
             return
         try:
-            client.close()
+            with _CHROMA_LOCK:
+                client.close()
         except Exception as e:
             print(f"[repo-index] close failed: {type(e).__name__}: {e}",
                   flush=True)
@@ -189,8 +208,7 @@ class RepoIndex:
             client = None
             with self._client_lock:
                 self._users -= 1
-                if self._users == 0 and self._close_pending:
-                    self._close_pending = False
+                if self._users == 0 and self._retired:
                     client, self._client = self._client, None
             self._close_client(client)
 
