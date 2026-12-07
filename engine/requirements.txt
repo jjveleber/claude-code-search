@@ -1,0 +1,12 @@
+chromadb==1.5.9
+watchdog>=3.0
+# CodeRankEmbed runs model code written against these releases. Newer
+# transformers removed get_extended_attention_mask and the model fails to
+# embed. Raise these pins only together, after a real index and search.
+sentence-transformers==5.4.1
+transformers==5.8.0
+einops>=0.7
+psutil>=5.9
+tree-sitter<0.22
+tree-sitter-languages>=1.10
+rank_bm25>=0.2.2
