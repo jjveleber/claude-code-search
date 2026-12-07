@@ -25,6 +25,27 @@ _CODERANK_QUERY_PREFIX = "Represent this query for searching relevant code: "
 # Global cache for the embedding model
 _EMB_MODEL_CACHE = {}
 
+# Device the model actually loaded on, recorded at load (for `doctor`).
+_DEVICE_INFO = {}
+
+
+def _describe_device(device) -> dict:
+    """{"device": "cuda:0", "name": "<GPU name>"} for a torch device. The
+    name is None when torch offers none (cpu, mps)."""
+    name = None
+    if device.type == "cuda":
+        try:
+            import torch
+            name = torch.cuda.get_device_name(device)
+        except Exception:
+            pass
+    return {"device": str(device), "name": name}
+
+
+def device_info() -> dict:
+    """Device of the loaded model, or {} if no model has loaded yet."""
+    return dict(_DEVICE_INFO)
+
 
 def _load(model_name, device):
     from sentence_transformers import SentenceTransformer
@@ -69,6 +90,7 @@ class HFCodeEmbeddingFunction(EmbeddingFunction):
         st_model = _load(model_name, device)
         st_model.max_seq_length = 512
         print(f"  Device: {st_model.device}")
+        _DEVICE_INFO.update(_describe_device(st_model.device))
         self._st_model = st_model
         _EMB_MODEL_CACHE[model_name] = st_model
 

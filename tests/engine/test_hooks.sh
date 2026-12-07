@@ -26,7 +26,7 @@ registry.enable(Path('$REPO'))
 "
 ERR=$(echo "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
       | "$ROOT/hooks/session_start.sh" 2>&1 >/dev/null) || fail "hook non-zero"
-echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning"
+echo "$ERR" | grep -q "code-search setup" || fail "expected setup warning, got: $ERR"
 
 # Test 3: registered repo, venv.ok faked -> emits additionalContext JSON
 # (venv_ok() also requires the venv interpreter to exist, so fake that too)
@@ -78,6 +78,48 @@ grep -qE "session_pid=$$\$" "$TMP/err6.log" \
 echo "{\"session_id\":\"s1\",\"cwd\":\"$TMP\"}" \
     | "$ROOT/hooks/session_end.sh" || fail "session_end non-zero"
 
+# Test 7: hooks.json must declare every hook in exec form (an "args" array).
+# Claude Code runs a shell-form hook through `sh -c`; where sh does not exec
+# its last command (dash: Ubuntu, WSL2) the hook's $PPID is then that
+# transient sh, the watch is registered under a pid that is already gone,
+# and the daemon prunes it within a minute. In exec form Claude Code spawns
+# the script directly, so $PPID is the long-lived Claude process. Each script
+# must also be directly executable for that: executable bit and a shebang.
+python3 - "$ROOT" <<'PYEOF' || fail "hooks.json is not exec form, or a hook script is not executable"
+import json, os, sys
+root = sys.argv[1]
+cfg = json.load(open(os.path.join(root, "hooks", "hooks.json")))
+entries = [h for groups in cfg["hooks"].values() for g in groups
+           for h in g["hooks"]]
+assert len(entries) >= 2, entries
+for h in entries:
+    assert isinstance(h.get("args"), list), f"shell-form hook: {h}"
+    script = h["command"].replace("${CLAUDE_PLUGIN_ROOT}", root)
+    assert os.access(script, os.X_OK), f"not executable: {script}"
+    with open(script, "rb") as f:
+        assert f.read(2) == b"#!", f"no shebang: {script}"
+PYEOF
+
+# Test 8: the failure Test 7 guards against, shown on this machine. Run the
+# hook the way the shell form does (`sh -c <path>`). Where sh does not exec,
+# the pid the hook would register is NOT this test's pid, unlike the direct
+# (exec form) call of Test 5. Where sh does exec (bash as sh, macOS) the two
+# forms agree and there is nothing to show.
+printf '#!/bin/sh\necho "$PPID"\n' > "$TMP/ppid.sh" && chmod +x "$TMP/ppid.sh"
+sh -c "$TMP/ppid.sh" > "$TMP/probe.out"
+if [ "$(cat "$TMP/probe.out")" != "$$" ]; then
+    CODE_SEARCH_SKIP_DAEMON=1 sh -c "$ROOT/hooks/session_start.sh" \
+        <<< "{\"session_id\":\"s1\",\"cwd\":\"$REPO\"}" \
+        2>"$TMP/err8.log" >/dev/null
+    grep -qE "session_pid=[0-9]+\$" "$TMP/err8.log" \
+        || fail "shell-form run logged no session pid: $(cat "$TMP/err8.log")"
+    if grep -qE "session_pid=$$\$" "$TMP/err8.log"; then
+        fail "expected the shell form to see a transient sh pid, not $$"
+    fi
+else
+    echo "note: sh execs its command here; shell and exec form agree"
+fi
+
 # ---- usage capture -----------------------------------------------------
 # Hooks are spawned here as plain foreground commands with stdin from a file
 # (no pipe, no subshell, no command substitution), the way Claude Code's exec
@@ -113,7 +155,7 @@ print(sum(1 for e in events if e['type'] == sys.argv[1]))
 " "$1"
 }
 
-# Test 7: every hook entry is exec form (an \"args\" list). In shell form the
+# Test 9: every hook entry is exec form (an \"args\" list). In shell form the
 # hook's parent is a transient sh, and the gate below could never open.
 python3 -c "
 import json, sys
@@ -130,7 +172,7 @@ for event in ('UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure'):
 assert n == 5, n
 " "$ROOT/hooks/hooks.json" || fail "hooks.json: an entry is not exec form"
 
-# Test 8: gate miss. With no state file for the caller, capture.sh exits 0,
+# Test 10: gate miss. With no state file for the caller, capture.sh exits 0,
 # prints nothing, creates no file and never starts python.
 mkdir -p "$TMP/fakebin"
 cat > "$TMP/fakebin/python3" <<EOF
@@ -146,7 +188,7 @@ CODE_SEARCH_HOME="$TMP/csh-none" PATH="$TMP/fakebin:$PATH" \
 [ ! -e "$TMP/csh-none" ] || fail "capture.sh created files on gate miss"
 [ ! -e "$TMP/python-started" ] || fail "capture.sh started python on gate miss"
 
-# Test 9: 50 gate misses finish in under 1 s
+# Test 11: 50 gate misses finish in under 1 s
 T0=$(python3 -c 'import time; print(time.time())')
 i=0
 while [ "$i" -lt 50 ]; do
@@ -159,7 +201,7 @@ took = time.time() - float(sys.argv[1])
 sys.exit(0 if took < 1.0 else 'too slow: %.2fs' % took)
 " "$T0" || fail "50 gate-miss calls took 1 s or more"
 
-# Test 10: session start in an enabled repo records the session for the
+# Test 12: session start in an enabled repo records the session for the
 # caller pid and logs session_start, also when the watch fails. The venv
 # interpreter faked in Test 3 cannot run, so the daemon cannot start here.
 BEFORE=$(count_events session_start)
@@ -181,11 +223,11 @@ assert e['cwd'] == sys.argv[4] and len(e['repo_id']) == 16, e
 [ "$(stat -c %a "$CODE_SEARCH_HOME" 2>/dev/null || stat -f %Lp "$CODE_SEARCH_HOME")" = "700" ] \
     || fail "home is not 0700"
 
-# the gate now opens: the fake python3 is reached (control for Test 8)
+# the gate now opens: the fake python3 is reached (control for Test 10)
 PATH="$TMP/fakebin:$PATH" "$ROOT/hooks/capture.sh" < "$TMP/tool.json"
 [ -e "$TMP/python-started" ] || fail "gate did not open after session start"
 
-# Test 11: capture.sh spawned directly by that same parent appends a tool event
+# Test 13: capture.sh spawned directly by that same parent appends a tool event
 "$ROOT/hooks/capture.sh" < "$TMP/tool.json" > "$TMP/out11" 2>&1 \
     || fail "capture.sh non-zero"
 [ ! -s "$TMP/out11" ] || fail "capture.sh printed: $(cat "$TMP/out11")"
@@ -201,7 +243,20 @@ if grep -rq "FILECANARY" "$CODE_SEARCH_HOME"; then
     fail "tool_response content reached CODE_SEARCH_HOME"
 fi
 
-# Test 12: sh -c invocation (shell form). It must exit 0 and print nothing
+# Test 13b: a project with its own top-level "engine" package. The hook runs
+# with the project as its working directory and must still import the
+# plugin's engine, never run the project's code.
+mkdir -p "$REPO/engine"
+echo "open('$TMP/project-code-ran', 'w').close()" > "$REPO/engine/__init__.py"
+"$ROOT/hooks/capture.sh" < "$TMP/tool.json" > "$TMP/out13b" 2>&1 \
+    || fail "capture.sh non-zero in a project with an engine package"
+rm -rf "$REPO/engine"
+[ ! -s "$TMP/out13b" ] || fail "capture.sh printed: $(cat "$TMP/out13b")"
+[ ! -e "$TMP/project-code-ran" ] \
+    || fail "capture.sh imported the project's own engine package"
+[ "$(count_events tool)" = "2" ] || fail "tool event not logged from such a project"
+
+# Test 14: sh -c invocation (shell form). It must exit 0 and print nothing
 # whether or not it logs: dash does not exec the script, so its \$PPID is a
 # transient sh and the gate stays shut; bash-as-sh execs and logs. This is
 # why exec form is required, and shell form must never error.
@@ -209,7 +264,7 @@ sh -c "$ROOT/hooks/capture.sh" < "$TMP/tool.json" > "$TMP/out12" 2>&1 \
     || fail "sh -c capture.sh non-zero"
 [ ! -s "$TMP/out12" ] || fail "sh -c capture.sh printed: $(cat "$TMP/out12")"
 
-# Test 13: CLAUDE_ENV_FILE receives the export line for a valid session id;
+# Test 15: CLAUDE_ENV_FILE receives the export line for a valid session id;
 # an invalid one writes nothing (the file is run as shell code).
 CLAUDE_ENV_FILE="$TMP/envfile" CODE_SEARCH_SKIP_DAEMON=1 \
     "$ROOT/hooks/session_start.sh" < "$TMP/start2.json" >/dev/null 2>&1 \
@@ -224,7 +279,7 @@ CLAUDE_ENV_FILE="$TMP/envfile-bad" CODE_SEARCH_SKIP_DAEMON=1 \
     || fail "session_start non-zero"
 [ ! -s "$TMP/envfile-bad" ] || fail "invalid session id reached the env file"
 
-# Test 14: session_end removes its own entry and logs session_end; the
+# Test 16: session_end removes its own entry and logs session_end; the
 # second session id in the file survives.
 CODE_SEARCH_SKIP_DAEMON=1 "$ROOT/hooks/session_end.sh" < "$TMP/end.json" \
     >/dev/null 2>&1 || fail "session_end non-zero"
@@ -245,7 +300,7 @@ BEFORE=$(count_events tool)
 "$ROOT/hooks/capture.sh" < "$TMP/tool.json"
 [ "$(count_events tool)" = "$BEFORE" ] || fail "ended session still captured"
 
-# Test 15: capture.sh parses and stays bash 3.2 safe
+# Test 17: capture.sh parses and stays bash 3.2 safe
 bash -n "$ROOT/hooks/capture.sh" || fail "capture.sh does not parse"
 if grep -q -e '\[\[' -e 'declare' -e '<(' "$ROOT/hooks/capture.sh"; then
     fail "capture.sh uses [[, declare or <("

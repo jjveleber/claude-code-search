@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # a newer push replaces a pull request's run; runs on main all finish
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: "3.12"
+
+      - name: Environment
+        run: |
+          uname -a
+          bash --version | head -1
+          python3 --version
+          git --version
+
+      - name: Hook contract tests
+        run: bash tests/engine/test_hooks.sh
+
+      # Python 3.9 stands in for an old system python3: the CLI and the hooks
+      # run under whatever python3 is on PATH. macOS ships its own 3.9 as
+      # /usr/bin/python3. The ubuntu image has none (and setup-python offers
+      # none for it), so uv fetches a standalone build there.
+      - name: Stdlib side under Python 3.9
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -m pip install -q --target "$RUNNER_TEMP/uv" uv
+            "$RUNNER_TEMP/uv/bin/uv" python install 3.9
+            PY39="$("$RUNNER_TEMP/uv/bin/uv" python find 3.9)"
+          else
+            PY39=/usr/bin/python3
+          fi
+          mkdir -p "$RUNNER_TEMP/py39/bin"
+          ln -sf "$PY39" "$RUNNER_TEMP/py39/bin/python3"
+          export PATH="$RUNNER_TEMP/py39/bin:$PATH"
+          python3 -c 'import sys; print(sys.version); assert sys.version_info[:2] == (3, 9)'
+          export CODE_SEARCH_HOME="$RUNNER_TEMP/csh39"
+          bin/code-search --help > /dev/null
+          bin/code-search status
+          PYTHONPATH="$PWD" python3 -c 'import engine.usagelog, engine.capture'
+          # no venv in this home: doctor must report that, not crash
+          bin/code-search doctor --json > "$RUNNER_TEMP/doctor39.json" || true
+          python3 - "$RUNNER_TEMP/doctor39.json" <<'PYEOF'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          status = {c["name"]: c["status"] for c in report["checks"]}
+          print(status)
+          assert report["ok"] is False and status["venv"] == "fail", report
+          assert len(status) == 7, status
+          PYEOF
+          bash tests/engine/test_hooks.sh
+
+      # The venv itself is built from scratch on every run, so the real
+      # install path is always exercised. Only pip's download cache is kept.
+      - name: pip cache location
+        id: pip
+        run: echo "dir=$(python3 -m pip cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore pip download cache
+        id: pip-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip.outputs.dir }}
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py${{ steps.python.outputs.python-version }}-${{ hashFiles('engine/requirements.txt', 'engine/setup_venv.py') }}
+
+      # No GPU on the ubuntu runner: let pip prefer the smaller CPU-only torch
+      # build, for this step only. `code-search setup` itself is unchanged.
+      - name: code-search setup (Linux, CPU-only torch)
+        if: runner.os == 'Linux'
+        env:
+          PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+        run: time bin/code-search setup
+
+      - name: code-search setup
+        if: runner.os != 'Linux'
+        run: time bin/code-search setup
+
+      - name: Save pip download cache
+        if: steps.pip-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip.outputs.dir }}
+          key: ${{ steps.pip-cache.outputs.cache-primary-key }}
+
+      - name: Installed versions
+        run: |
+          ~/.code-search/venv/bin/python3 -m pip list 2>/dev/null \
+            | grep -i -E '^(torch|chromadb|transformers|sentence-transformers|huggingface.hub|tree-sitter|tree-sitter-languages|watchdog) '
+
+      - name: Restore model cache
+        id: hf-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-${{ hashFiles('engine/offline.py') }}
+
+      - name: "Smoke: enable, search, doctor"
+        run: |
+          set -euo pipefail
+          CS="$GITHUB_WORKSPACE/bin/code-search"
+          REPO="$RUNNER_TEMP/smoke-repo"
+          mkdir -p "$REPO"
+          cp tests/fixtures/sample.py tests/fixtures/sample.js tests/fixtures/sample.c "$REPO/"
+          cd "$REPO"
+          git init -q
+          git add .
+          git -c user.email=ci@example.invalid -c user.name=ci commit -qm init
+          "$CS" enable
+          # search waits (bounded) for the model load and the first index;
+          # on a model cache miss this is also the pinned snapshot download
+          "$CS" search "parse a sample function" | tee "$RUNNER_TEMP/search.out"
+          grep -q "MATCH 1:" "$RUNNER_TEMP/search.out"
+          "$CS" doctor --json
+          "$CS" doctor
+          "$CS" status
+
+      - name: Save model cache
+        if: steps.hf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ steps.hf-cache.outputs.cache-primary-key }}
+
+      # pytest runs under the product venv's interpreter. pytest itself is
+      # installed outside the venv, and its directory is appended to sys.path
+      # (not put on PYTHONPATH), so it can never shadow a venv package and
+      # the venv stays exactly what setup built. The smoke step has cached
+      # the model, so tests that need it must run: a skip fails the step.
+      # The short --basetemp keeps unix socket paths under the macOS limit.
+      - name: pytest
+        env:
+          CODE_SEARCH_REQUIRE_MODEL: "1"
+        run: |
+          set -euo pipefail
+          PY="$HOME/.code-search/venv/bin/python3"
+          "$PY" -m pip install -q --target "$RUNNER_TEMP/pytest-pkgs" pytest==9.0.3
+          "$PY" -c 'import sys; sys.path.append(sys.argv.pop(1)); import pytest; sys.exit(pytest.main(sys.argv[1:]))' \
+            "$RUNNER_TEMP/pytest-pkgs" tests/ -q -rs --basetemp=/tmp/pt | tee "$RUNNER_TEMP/pytest.out"
+          if grep -E "[0-9]+ skipped" "$RUNNER_TEMP/pytest.out"; then
+            echo "tests were skipped" >&2
+            exit 1
+          fi
+
+      - name: End-to-end test
+        run: CODE_SEARCH_E2E_VENV="$HOME/.code-search/venv" bash tests/engine/test_e2e_central.sh
+
+      - name: Daemon log (on failure)
+        if: failure()
+        run: |
+          bin/code-search doctor --json || true
+          tail -n 200 ~/.code-search/logs/daemon.log || true
