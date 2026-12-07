@@ -22,9 +22,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         id: python
         with:
           python-version: "3.12"
@@ -48,7 +48,7 @@ jobs:
 
       - name: Restore central venv
         id: venv-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.code-search/venv
@@ -60,7 +60,7 @@ jobs:
 
       - name: Save central venv
         if: steps.venv-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.code-search/venv
@@ -74,7 +74,7 @@ jobs:
 
       - name: Restore model cache
         id: hf-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/huggingface
           key: hf-${{ runner.os }}-${{ hashFiles('engine/embedding.py', 'engine/daemon.py') }}
@@ -103,7 +103,7 @@ jobs:
 
       - name: Save model cache
         if: steps.hf-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.cache/huggingface
           key: ${{ steps.hf-cache.outputs.cache-primary-key }}

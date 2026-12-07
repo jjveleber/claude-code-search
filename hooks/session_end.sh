@@ -11,7 +11,9 @@ export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 # unwatch a silent no-op against a pid that was never registered.
 export CODE_SEARCH_SESSION_PID="$PPID"
 
-python3 <(cat <<'PYEOF'
+# The script arrives on fd 3 so stdin stays the hook payload. Not a heredoc
+# inside <(...): bash 3.2 (macOS) cannot parse one that contains quotes.
+python3 /dev/fd/3 3<<'PYEOF'
 import json
 import os
 import sys
@@ -36,5 +38,4 @@ else:
     print(f"code-search: [skip-daemon] session_pid={session_pid}",
           file=sys.stderr)
 PYEOF
-)
 exit 0
