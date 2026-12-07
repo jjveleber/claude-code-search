@@ -178,7 +178,14 @@ Phase B: learning
   Notable: raw Bash commands are never stored; result-count tuning cut; three health
   measures judged (skip rate reported without a verdict). Prerequisites from PR #49:
   exec-form hooks, stdlib side imports on Python 3.9.
-- [ ] 9. Capture
+- [x] 9. Capture. PR #53: `engine/usagelog.py`, `engine/capture.py`, `hooks/capture.sh`,
+  search records with the full candidate trace. 482 tests, CI green on both OSes. Hook cost
+  on this machine: about 1.9 ms for a session in a repo that is not enabled, about 23 ms
+  when enabled. Three review rounds; the first found a privacy escape (a `#` comment made
+  the next command line land in a stored pattern), a `git status` that took `index.lock`,
+  unbounded lock waits in session hooks, and project code shadowing plugin imports: all
+  fixed. Stored queries have outside-path terms replaced by `<abs>` (spec amended).
+  Not verified: a live Claude Code session (hooks were driven by fixtures and a driver).
 - [ ] 10. Insights, health check, episode review
 - [ ] 11. Replay tuning
 
