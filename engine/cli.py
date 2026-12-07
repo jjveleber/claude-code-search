@@ -270,10 +270,11 @@ def _doctor_model_cache() -> dict:
                                  if d.is_dir() and any(d.iterdir()))
         except OSError:
             repos[repo] = []
-    missing = [r for r, revs in repos.items() if not revs]
-    if missing:
+    # Only the model repo itself is required: a fresh install loads fine
+    # without a nomic-bert-2048 snapshot, which is listed for diagnosis only.
+    if not repos[MODEL_REPOS[0]]:
         return _check("model cache", "fail",
-                      f"not cached: {', '.join(missing)} (downloads on first "
+                      f"not cached: {MODEL_REPOS[0]} (downloads on first "
                       f"model load; needs network once)",
                       {"hub_cache": str(hub), "snapshots": repos})
     return _check("model cache", "pass", f"{MODEL_REPOS[0]} cached",

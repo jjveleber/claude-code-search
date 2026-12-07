@@ -363,10 +363,10 @@ def test_doctor_model_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     c = cli._doctor_model_cache()
     assert c["status"] == "fail" and "nomic-ai/CodeRankEmbed" in c["summary"]
-    for repo in cli.MODEL_REPOS:
-        snap = hub / ("models--" + repo.replace("/", "--")) / "snapshots" / "abc"
-        snap.mkdir(parents=True)
-        (snap / "config.json").write_text("{}")
+    snap = hub / "models--nomic-ai--CodeRankEmbed" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
     c = cli._doctor_model_cache()
     assert c["status"] == "pass"
-    assert c["detail"]["snapshots"]["nomic-ai/CodeRankEmbed"] == ["abc"]
+    assert c["detail"]["snapshots"] == {"nomic-ai/CodeRankEmbed": ["abc"],
+                                        "nomic-ai/nomic-bert-2048": []}
