@@ -93,19 +93,21 @@ def resolve(worktree_root: Path) -> Resolved:
     )
 
 
+MIN_BM25_WEIGHT = 0.01
 MAX_BM25_WEIGHT = 100.0
 
 
 def valid_weight(w) -> float | None:
     """`w` as a float when it is a usable BM25 fusion weight (a real number
-    with 0 < w <= 100, not a bool), else None. Never raises: NaN, infinity
-    and an integer too large for a float are all refused."""
+    with 0.01 <= w <= 100, not a bool), else None. Never raises: NaN,
+    infinity and an integer too large for a float are all refused. The
+    lower bound keeps a weight printable without an exponent."""
     if isinstance(w, bool) or not isinstance(w, (int, float)):
         return None
-    if not (0 < w <= MAX_BM25_WEIGHT):
+    if not (MIN_BM25_WEIGHT <= w <= MAX_BM25_WEIGHT):
         return None
     w = float(w)
-    return w if math.isfinite(w) and w > 0 else None
+    return w if math.isfinite(w) else None
 
 
 def _bm25_weight(fam: dict) -> float:

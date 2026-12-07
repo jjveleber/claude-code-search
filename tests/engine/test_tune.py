@@ -76,6 +76,12 @@ def bench_log(reg, sessions=20, per_session=3, hits=False, setting=None):
     return logs
 
 
+def rewrite(logs):
+    """Replace the usage log: what was searched since a change of settings."""
+    paths.usage_log_path().unlink()
+    write(logs)
+
+
 def write(logs):
     for log in logs if isinstance(logs, list) else [logs]:
         for ev in log.events:
@@ -243,10 +249,11 @@ def _logged(log, at, name, chunks, setting=None, then=None):
 ON = {"use_bm25": True, "bm25_active": True, "bm25_weight": 1.0}
 
 
-def test_a_target_from_results_counts_only_under_the_settings_that_ran(home):
-    """A target the logged search itself returned favours the setting that
-    was live then. Such an item is kept only when that setting is the
-    current one; a file edited without being returned is kept always."""
+def test_only_searches_made_under_the_current_settings_are_kept(home):
+    """A target the logged search returned favours the setting that was
+    live then; a target it did not return is in the log only because that
+    setting missed. Either way the item says nothing fair about another
+    setting, so both are left out unless that setting is the current one."""
     log = Log(repo=home.repo_id, family=home.family_id)
     hit = lambda k: [(target(k), 1, 30)]
     _logged(log, 0, "hit off", hit(1), None, target(1))
@@ -258,9 +265,12 @@ def test_a_target_from_results_counts_only_under_the_settings_that_ran(home):
             dict(ON, bm25_active=False), target(4))
     _logged(log, 4000, "miss on", OTHER, ON, target(5))
     _logged(log, 5000, "miss off", OTHER, None, target(6))
-    # the record does not say what ran: it matches no setting
-    _logged(log, 6000, "hit unknown", hit(7),
-            {"use_bm25": True, "bm25_active": "zq"}, target(7))
+    # a record that does not say what ran counts as BM25 off (spec 5.2)
+    rec = _logged(log, 6000, "hit unsaid", hit(7), None, target(7))
+    del rec["settings"]["bm25_active"], rec["settings"]["use_bm25"]
+    _logged(log, 6500, "miss odd", OTHER,
+            {"use_bm25": True, "bm25_active": "zq"}, target(10))
+    # BM25 was fused with a weight that cannot be read: no setting matches
     _logged(log, 7000, "hit bad weight", hit(8),
             dict(ON, bm25_weight=10 ** 400), target(8))
     # credited by an open instead of the first edit: the same rule
@@ -276,12 +286,12 @@ def test_a_target_from_results_counts_only_under_the_settings_that_ran(home):
                                                                  "open"))
                    for it in items)
         return [it["query"] for it in items], counts["other"]
-    misses = ["miss on", "miss off"]
     assert kept((False, 1.0)) == (
-        ["hit off", "hit flag only"] + misses, 5)
-    assert kept((True, 1.0)) == (["hit on"] + misses + ["open on"], 5)
-    assert kept((True, 2.0)) == (["hit on heavy"] + misses, 6)
-    assert kept((True, 0.5)) == (misses, 7)
+        ["hit off", "hit flag only", "miss off", "hit unsaid", "miss odd"],
+        5)
+    assert kept((True, 1.0)) == (["hit on", "miss on", "open on"], 7)
+    assert kept((True, 2.0)) == (["hit on heavy"], 9)
+    assert kept((True, 0.5)) == ([], 10)
     # with BM25 off the stored weight plays no part
     assert kept((False, 2.0)) == kept((False, 1.0))
 
@@ -672,7 +682,7 @@ PROPOSAL = """\
 code-search tune: 60 queries from 20 sessions (0 dropped: target no longer exists; 0 excluded: query not replayable as stored, or target created by the edit)
   0 searches left out: made under different settings
   0 older queries left out: only the newest 300 are replayed
-note: 0 queries are scored on a target that the current settings returned, which favours the current settings; 60 on a target edited after a search that did not return it, which counts against the settings in use at that time
+note: every query here ran under the current settings: 0 are scored on a target those settings returned, which favours them; 60 on a target edited after a search that did not return it, which counts against them
 note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move a row, and not every setting by the same amount
 
   setting                        MRR    hit@5   top1
@@ -820,10 +830,106 @@ def test_searches_made_under_other_settings_are_counted_and_left_out(
     assert (rc, err) == (0, "")
     assert "60 queries from 20 sessions" in out
     assert "\n  0 searches left out: made under different settings\n" in out
-    assert "\nnote: 60 queries are scored on a target that the current " \
-           "settings returned, which favours the current settings; 0 on a " \
-           "target edited after a search that did not return it" in out
+    assert "\nnote: every query here ran under the current settings: 60 " \
+           "are scored on a target those settings returned, which favours " \
+           "them; 0 on a target edited after a search that did not return " \
+           "it, which counts against them\n" in out
     assert_content_free(home, out, err)
+    assert_vocabulary(out)
+
+
+def _selected_log(reg, seed, logged, sessions=26, per_session=3,
+                  incumbent_sessions=0):
+    """A log as a correlated world writes it. Query k has a difficulty; a
+    setting finds its target when difficulty plus the setting's reach
+    (off 0, then one step per weight) is high enough, so settings near
+    each other agree. Each search is logged under `logged` with what that
+    setting did: the target returned, or a miss; either way the target is
+    edited next. The last `incumbent_sessions` sessions are logged under
+    weight 1.0 instead. Returns (logs, found): found(k, bm25, weight)."""
+    import random
+    rng = random.Random(seed)
+    reach = {(False, 1.0): 0.0, (True, 0.5): 0.15, (True, 1.0): 0.3,
+             (True, 2.0): 0.45}
+    n = sessions * per_session
+    ease = [rng.random() for _ in range(n)]
+
+    def found(k, bm25, weight):
+        return ease[k] + reach[bm25, weight if bm25 else 1.0] > 0.75
+    logs, k = [], 0
+    for s in range(sessions):
+        setting = (True, 1.0) if s >= sessions - incumbent_sessions \
+            else logged
+        log = Log(session="zqcanarysession-%04d" % s, repo=reg.repo_id,
+                  family=reg.family_id)
+        log.session_start(0)
+        for i in range(per_session):
+            rec = _logged(log, 1000 * (i + 1), query(k),
+                          [(target(k), 1, 30)] if found(k, *setting)
+                          else OTHER,
+                          {"use_bm25": setting[0], "bm25_active": setting[0],
+                           "bm25_weight": setting[1]}, target(k))
+            rec["query"] = query(k)
+            k += 1
+        logs.append(log)
+    return logs, found
+
+
+@pytest.mark.parametrize("logged", [(False, 1.0), (True, 2.0), (True, 0.5)])
+def test_a_log_made_under_another_setting_proposes_nothing(
+        home, capsys, monkeypatch, logged):
+    """The reviewer's simulation. Right after an apply the whole log was
+    made under the old setting. Its misses are a selected sample: kept,
+    they make the setting least like the old one look best (weight 2.0
+    after a log under BM25 off, BM25 off after a log under weight 2.0).
+    Nothing made under another setting is scored, in any of 12 worlds."""
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
+    registry.set_search_settings(Path(home.main_path), True, 1.0, {})
+    before = paths.registry_path().read_bytes()
+    for seed in range(12):
+        logs, found = _selected_log(home, seed, logged)
+        if paths.usage_log_path().exists():
+            paths.usage_log_path().unlink()
+        write(logs)
+        fake = use(monkeypatch, FakeReplay(
+            lambda k, bm25, w: 1 if found(k, bm25, w) else None))
+        rc, out, err = run(capsys, "--apply")
+        assert (rc, err) == (0, "")
+        assert out.startswith(
+            "code-search tune: not enough data: 0 of 50 queries, 0 of 20 "
+            "sessions (")
+        assert "\n  78 searches left out: made under different " \
+               "settings\n" in out
+        assert out.endswith("Nothing changed.\n") and "winner" not in out
+        assert fake.calls == []
+        assert paths.registry_path().read_bytes() == before
+        assert_vocabulary(out)
+
+
+def test_a_mixed_log_scores_only_what_ran_under_the_current_settings(
+        home, capsys, monkeypatch):
+    """Six sessions under BM25 off (before an apply), twenty under the
+    applied weight 1.0: only the queries of the twenty are replayed."""
+    registry.set_search_settings(Path(home.main_path), True, 1.0, {})
+    logs, found = _selected_log(home, 3, (False, 1.0),
+                                incumbent_sessions=20)
+    write(logs)
+    fake = use(monkeypatch, FakeReplay(
+        lambda k, bm25, w: 1 if found(k, bm25, w) else None))
+    rc, out, err = run(capsys)
+    assert (rc, err) == (0, "")
+    assert out.startswith("code-search tune: 60 queries from 20 sessions (")
+    assert "\n  18 searches left out: made under different settings\n" in out
+    assert {int(re.search(r"(\d+)$", q).group(1)) for q, *_ in fake.calls} \
+        == set(range(18, 78))
+    # hits and misses of the current settings, counted as such
+    hits = sum(found(k, True, 1.0) for k in range(18, 78))
+    assert 0 < hits < 60
+    assert ("\nnote: every query here ran under the current settings: %d "
+            "are scored on a target those settings returned, which favours "
+            "them; %d on a target edited after a search that did not "
+            "return it, which counts against them\n" % (hits, 60 - hits)) \
+        in out
     assert_vocabulary(out)
 
 
@@ -946,7 +1052,7 @@ def test_apply_writes_the_keys_of_the_spec_and_prints_previous_values(
         "applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved "
         "in the registry\n"
         "reindex queued (worktrees: 1): the BM25 corpus is built from the "
-        "index, nothing is embedded again\n"
+        "index; changed files are indexed as usual\n"
         "To undo: code-search tune --reset\n")
     fam = family(home)
     assert set(fam) == {"main_path", "enabled_at", "bm25", "worktrees",
@@ -980,8 +1086,14 @@ def test_apply_twice_then_reset_leads_back_to_the_values_before_tuning(
     use(monkeypatch, FakeReplay(helps))
     assert run(capsys, "--apply")[0] == 0
     first = family(home)
-    # the same evidence again: the applied setting is now the current one,
-    # nothing beats it, nothing is written
+    # the log from before the apply is no evidence about the new setting
+    rc, out, _ = run(capsys, "--apply")
+    assert "not enough data: 0 of 50 queries" in out
+    assert "\n  60 searches left out: made under different settings\n" in out
+    assert family(home) == first
+    # searches made since, with the same evidence: the applied setting is
+    # now the current one, nothing beats it, nothing is written
+    rewrite(bench_log(home, setting=(True, 1.0)))
     rc, out, _ = run(capsys, "--apply")
     assert rc == 0
     assert "  bm25 on, weight 1.0 (current)" in out
@@ -1024,7 +1136,7 @@ def test_apply_twice_then_reset_leads_back_to_the_values_before_tuning(
 def test_reset_keeps_bm25_of_a_repo_enabled_with_bm25(home, capsys,
                                                       monkeypatch):
     registry.enable(Path(home.main_path), bm25=True)
-    write(bench_log(home))
+    write(bench_log(home, setting=(True, 1.0)))
     queued = []
     monkeypatch.setattr(tune, "_queue_reindex",
                         lambda family_id, bm25: queued.append(bm25))
@@ -1090,7 +1202,7 @@ def test_damaged_tuning_record_is_never_put_back_into_use(
     assert_vocabulary(out)
     # --apply over the damaged record: `previous` is what was in effect
     paths.registry_path().write_bytes(damaged)
-    write(bench_log(home))
+    write(bench_log(home, setting=(True, weight)))
     use(monkeypatch, FakeReplay(lambda k, bm25, w: 3 if bm25 else 1))
     rc, out, err = run(capsys, "--apply")
     assert (rc, err) == (0, "")
@@ -1109,7 +1221,8 @@ def _w(weight):
     {"bm25_weight": 10 ** 400},
     {"bm25_weight": 2.0, "tuned": {"previous": {
         "bm25": False, "bm25_weight": 10 ** 400}}},
-    {"bm25_weight": 101}, {"bm25_weight": 1e308}])
+    {"bm25_weight": 101}, {"bm25_weight": 1e308}, {"bm25_weight": 5e-324},
+    {"bm25_weight": 0.0099}])
 def test_reset_repairs_a_registry_with_a_hostile_weight(home, capsys,
                                                         monkeypatch, search):
     """An integer too large for a float once made `registry.resolve` raise
@@ -1126,7 +1239,9 @@ def test_reset_repairs_a_registry_with_a_hostile_weight(home, capsys,
     assert out.startswith("reset: the saved values were unreadable; bm25 "
                           "stays on, weight ")
     assert "search" not in family(home)
+    # (a tiny weight was once printed as 4.94066e-324: "e" is no word here)
     assert_vocabulary(out)
+    assert not re.search(r"\de", out)
 
 
 def test_previous_is_what_the_registry_holds_at_the_moment_of_the_write(
@@ -1176,12 +1291,14 @@ def test_apply_and_reset_queue_a_reindex_in_every_worktree_both_ways(
     rc, out, err = run(capsys, "--apply")
     assert (rc, err) == (0, "")
     assert "\nreindex queued (worktrees: 2): the BM25 corpus is built from " \
-           "the index, nothing is embedded again\n" in out
+           "the index; changed files are indexed as usual\n" in out
+    assert "embedded" not in out
     assert sent == [{"cmd": "reindex", "repo": home.main_path},
                     {"cmd": "reindex", "repo": wt}]
     assert_content_free(home, out, err)
     # a change of weight alone needs no index run
     del sent[:]
+    rewrite(bench_log(home, setting=(True, 1.0)))
     use(monkeypatch, FakeReplay(
         lambda k, bm25, w: 1 if bm25 and w == 2.0 else 3))
     rc, out, err = run(capsys, "--apply")
@@ -1193,8 +1310,8 @@ def test_apply_and_reset_queue_a_reindex_in_every_worktree_both_ways(
     assert out == (
         "reset: bm25 on -> off, weight 2.0 -> 1.0; tuned settings removed "
         "from the registry\n"
-        "reindex queued (worktrees: 2): the stored BM25 corpus is removed, "
-        "nothing is embedded again\n")
+        "reindex queued (worktrees: 2): the stored BM25 corpus is removed; "
+        "changed files are indexed as usual\n")
     assert [p["repo"] for p in sent] == [home.main_path, wt]
     assert_vocabulary(out)
 

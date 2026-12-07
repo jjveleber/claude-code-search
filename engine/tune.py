@@ -56,10 +56,10 @@ _T = {
               "replayed",
     "skipped": "  {k} queries skipped: the search daemon refused them",
     "dominant": "not enough evidence: one session dominates",
-    "bias": "note: {h} queries are scored on a target that the current "
-            "settings returned, which favours the current settings; {e} on "
-            "a target edited after a search that did not return it, which "
-            "counts against the settings in use at that time",
+    "bias": "note: every query here ran under the current settings: {h} "
+            "are scored on a target those settings returned, which favours "
+            "them; {e} on a target edited after a search that did not "
+            "return it, which counts against them",
     "today": "note: every setting was replayed against the index as it is "
              "today, not as it was when each search ran; files changed "
              "since then can move a row, and not every setting by the same "
@@ -91,9 +91,10 @@ _T = {
                      "values from before tuning stay saved in the registry",
     "undo": "To undo: code-search tune --reset",
     "reindex_on": "reindex queued (worktrees: {n}): the BM25 corpus is "
-                  "built from the index, nothing is embedded again",
+                  "built from the index; changed files are indexed as "
+                  "usual",
     "reindex_off": "reindex queued (worktrees: {n}): the stored BM25 "
-                   "corpus is removed, nothing is embedded again",
+                   "corpus is removed; changed files are indexed as usual",
     "reindex_later": "reindex not queued (worktrees: {n}): it runs at the "
                      "next session start there, or run code-search "
                      "reindex",
@@ -158,15 +159,13 @@ def _setting(incumbent):
 
 
 def _logged_setting(settings):
-    """The setting a logged search really ran under, as (bm25, weight), or
-    None when the record does not say. BM25 counts as on only when it was
-    fused (`bm25_active`): asked for with no corpus is a semantic search."""
+    """The setting a logged search really ran under, as (bm25, weight).
+    BM25 counts as on only when it was fused (`bm25_active` is true): asked
+    for with no corpus is a semantic search, and a record that does not
+    say counts as BM25 off. An unusable weight matches no setting."""
     if settings.get("bm25_active") is True:
         return (True, registry.valid_weight(settings.get("bm25_weight")))
-    if settings.get("bm25_active") is False \
-            or settings.get("use_bm25") is False:
-        return (False, 1.0)
-    return None
+    return (False, 1.0)
 
 
 def build_benchmark(episodes, family_id, root, incumbent):
@@ -174,10 +173,12 @@ def build_benchmark(episodes, family_id, root, incumbent):
     all_files, targets, episode, session_id, cluster, t, from_results}.
     `targets` is the first edit's path when the search precedes it, else the
     paths credited to the search. `from_results` says the logged search
-    itself returned a target; such an item is kept only when the search ran
-    under `incumbent` = (bm25, bm25_weight), because its target favours the
-    setting that returned it. `cluster` is the session id, or a value of its
-    own for a search without one.
+    itself returned a target. An item is kept only when its search ran
+    under `incumbent` = (bm25, bm25_weight): a target that was returned
+    favours the setting that returned it, and a target that was not is in
+    the log only because that setting missed, which favours the settings
+    least like it. `cluster` is the session id, or a value of its own for a
+    search without one.
 
     `counts`: `dropped` (every target is gone from the working tree at
     `root`), `excluded` (the stored query cannot be replayed: it holds the
@@ -215,7 +216,7 @@ def build_benchmark(episodes, family_id, root, incumbent):
                 counts["excluded"] += 1
                 continue
             from_results = any(p in s["returned"] for p in targets)
-            if from_results and _logged_setting(rec["settings"]) != current:
+            if _logged_setting(rec["settings"]) != current:
                 counts["other"] += 1
                 continue
             all_files = rec["settings"].get("all_files") is True

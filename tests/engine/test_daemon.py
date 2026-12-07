@@ -1341,6 +1341,7 @@ def test_replay_refuses_a_bad_bm25_weight(monkeypatch, tmp_path):
     d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
     req = {"cmd": "replay", "repo": str(repo), "query": "q", "use_bm25": True}
     for bad in (None, "2.0", 0, -1.0, True, False, [2.0], 100.5, 10 ** 400,
+                0.009, 5e-324,
                 float("nan"), float("inf")):
         assert d.handle(dict(req, bm25_weight=bad)) == {
             "ok": False, "error": "bad request"}, bad

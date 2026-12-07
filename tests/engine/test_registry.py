@@ -186,6 +186,7 @@ def test_set_search_settings_needs_an_enabled_family(tmp_path):
     {"bm25_weight": float("nan")}, {"bm25_weight": float("inf")},
     {"bm25_weight": 1e308}, {"bm25_weight": 100.5}, {"bm25_weight": 101},
     {"bm25_weight": 10 ** 400}, {"bm25_weight": -10 ** 400},
+    {"bm25_weight": 5e-324}, {"bm25_weight": 0.009},
     {"bm25_weight": [2.0]}])
 def test_resolve_ignores_an_unusable_weight(tmp_path, search):
     repo = make_repo(tmp_path)
@@ -196,11 +197,12 @@ def test_resolve_ignores_an_unusable_weight(tmp_path, search):
     assert registry.resolve(repo).bm25_weight == 1.0
 
 
-def test_valid_weight_is_a_real_number_above_0_up_to_100():
-    for w, want in ((2, 2.0), (0.5, 0.5), (100, 100.0), (1e-9, 1e-9)):
+def test_valid_weight_is_a_real_number_from_one_hundredth_to_100():
+    for w, want in ((2, 2.0), (0.5, 0.5), (100, 100.0), (0.01, 0.01)):
         got = registry.valid_weight(w)
         assert got == want and isinstance(got, float)
-    for w in (0, -1, 100.0001, 10 ** 400, float("nan"), float("inf"),
+    for w in (0, -1, 0.0099, 1e-9, 5e-324, 100.0001, 10 ** 400,
+              float("nan"), float("inf"),
               float("-inf"), True, False, None, "1.0", [1.0], {}):
         assert registry.valid_weight(w) is None, w
 
