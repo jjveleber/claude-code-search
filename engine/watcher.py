@@ -132,21 +132,33 @@ class _Handler(FileSystemEventHandler):
         self._w = watch
 
     def on_any_event(self, event):
-        if event.is_directory or event.event_type in ("opened", "closed_no_write"):
+        if event.event_type in ("opened", "closed_no_write"):
+            return
+        # Directory create/modify is noise, but inotify reports a directory
+        # moved out of the repo as one directory delete with no per-file
+        # events, so directory deletes and moves must still trigger.
+        if event.is_directory and event.event_type not in ("deleted", "moved"):
             return
         # A move carries two paths. Either side may be tracked, so check both:
-        # src alone drops a file moved in from an ignored dir or from outside
-        # the repo. Older watchdog has no dest_path on non-move events.
+        # src alone drops a file moved in from an ignored dir. Older watchdog
+        # has no dest_path on non-move events.
         for path in (event.src_path, getattr(event, "dest_path", "")):
             if not path:
                 continue
+            # Resolve the parent only: a symlink is a tracked file itself and
+            # must not be swapped for its target.
+            p = Path(path)
             try:
-                rel = str(Path(path).resolve().relative_to(self._w.root))
+                rel = str((p.parent.resolve() / p.name)
+                          .relative_to(self._w.root))
             except ValueError:
                 continue
             if should_ignore(self._w.root, rel):
                 continue
-            self._w._enqueue(rel)
+            # Trailing slash on directories: the directory may be gone by the
+            # time _flush asks git, and only the slash lets a directory-only
+            # .gitignore pattern ("dir/") match a path that no longer exists.
+            self._w._enqueue(rel + "/" if event.is_directory else rel)
 
 
 class RepoWatch:
