@@ -92,6 +92,23 @@ Everything the tool owns lives under `~/.code-search` (override with `CODE_SEARC
 
 > **Dotfile sync warning:** if you sync your home directory (chezmoi, a dotfiles repo, etc.), exclude `~/.code-search` — it holds multi-gigabyte venvs and machine-local indexes/sockets that should not travel between machines.
 
+## Network use
+
+Your code, your queries, and the index never leave the machine. The tool uses the network for two things and nothing else:
+
+1. **Installing dependencies.** `code-search setup` runs `pip install`, which downloads packages from PyPI (and, on WSL2 with an AMD GPU, the torch build from `download.pytorch.org`). `code-search enable` runs the same setup first when the central venv is missing or out of date, for example after an upgrade changes the requirements.
+2. **Downloading the embedding model.** The first model load fetches `nomic-ai/CodeRankEmbed` (about 550 MB) from the Hugging Face Hub into the Hugging Face cache (`~/.cache/huggingface/hub` unless `HF_HUB_CACHE`, `HF_HOME` or `XDG_CACHE_HOME` says otherwise). No account token is sent, even when `HF_TOKEN` is set. If the download is interrupted, or the cached files are later removed, the next daemon start fetches what is missing.
+
+Once the model is fully cached, everything runs offline:
+
+- Each time the daemon starts it checks, on disk only, whether every file of the pinned model snapshot is present. If so, it sets `HF_HUB_OFFLINE=1` before any Hugging Face library is imported and loads the model straight from the snapshot directory, so it does not check in with the Hub. The one daemon process that performed a download is not in offline mode itself (it has no further reason to call the Hub); every later one is.
+- `HF_HUB_DISABLE_TELEMETRY=1` is set for Hugging Face. ChromaDB is opened with `anonymized_telemetry=False`; the pinned ChromaDB 1.5.9 sends no telemetry either way (its telemetry client is an empty stub), so that setting is a safeguard against a future version, not what keeps it quiet today.
+- The CLI, the hooks, and the daemon talk to each other over a Unix socket under `~/.code-search`. Nothing listens on a network port.
+
+**Pinned model.** CodeRankEmbed ships its own Python model code, which is loaded with `trust_remote_code=True`. The model is pinned to one exact Hub commit (`3c4b60807d71f79b43f3c4363786d9493691f8b1`, in `engine/offline.py`). The tool resolves that commit's snapshot directory itself and loads the weights and the code from it, so both are fixed by the commit. The two code files (`configuration_hf_nomic_bert.py`, `modeling_hf_nomic_bert.py`) live in the model's own repo, and no other repo supplies code. To review what runs, read those two files at that commit.
+
+Tests in `tests/engine/test_local_only.py` enforce this. One indexes and searches through a real daemon with every non-Unix socket call made from Python (connect, send, bind, listen, name lookups) set to fail and be recorded, and requires that none was attempted. Another checks that the weights and the model code are read from the pinned snapshot. Their limit: a native library that opened a socket without going through Python would not be seen.
+
 ## Migrating from v1
 
 The old per-repo install (five scripts copied into the repo root, a local `.venv-code-search`, hook entries in `.claude/settings.local.json`) is gone. To migrate each old repo, just run:

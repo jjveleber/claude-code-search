@@ -509,6 +509,7 @@ def test_model_stack_is_pinned_exactly():
     # (AttributeError: get_extended_attention_mask). Exact pins only.
     lines = [l.strip() for l in setup_venv.REQUIREMENTS.read_text().splitlines()
              if l.strip() and not l.startswith("#")]
-    for pkg in ("transformers", "sentence-transformers", "chromadb"):
+    for pkg in ("transformers", "sentence-transformers", "chromadb",
+                "huggingface_hub"):
         match = [l for l in lines if l.split("==")[0] == pkg]
         assert match and "==" in match[0], f"{pkg} must be pinned with =="
