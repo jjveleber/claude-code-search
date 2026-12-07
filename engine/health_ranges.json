@@ -1,0 +1,11 @@
+{
+  "release": "2.0.0",
+  "provisional": true,
+  "source": "hit_rate and top_result_hit_rate: eval/benchmarks/cpython.json unit eval, top 5, returned chunks only, 13 of 16 hit and 5 of 16 at rank 1, 2026-12-07, 59b8ade, minus 0.20; miss_rate: placeholder. Caveat: benchmark hit@5 on 16 task prompts is a different quantity from behavioural hit rate, and the 0.20 slack is a judgment",
+  "min_samples": 50,
+  "measures": {
+    "hit_rate":            {"min": 0.61, "max": null},
+    "top_result_hit_rate": {"min": 0.11, "max": null},
+    "miss_rate":           {"min": null, "max": 0.40}
+  }
+}

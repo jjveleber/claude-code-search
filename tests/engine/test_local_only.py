@@ -477,3 +477,60 @@ def test_weights_and_code_load_from_the_pinned_snapshot(real_model, tripwire,
     for name, file in report["remote"].items():
         assert Path(file).read_bytes() == (
             real_snapshot / Path(file).name).read_bytes(), name
+
+
+# -- the usage report (no model, no daemon) -----------------------------
+@pytest.mark.parametrize("argv", [["insights"], ["insights", "--json"],
+                                  ["insights", "--episodes"],
+                                  ["insights", "--no-replay", "--repo"]])
+def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
+                                       argv):
+    """`insights` reads the local log and prints: it opens no network
+    socket, starts no daemon and writes nothing."""
+    from engine import registry, usagelog
+    from tests.engine.test_insights import A, Log
+    env, log = tripwire
+    home = tmp_path / "csh"
+    env["CODE_SEARCH_HOME"] = str(home)
+    repo = make_repo(tmp_path)
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(home))
+    reg = registry.enable(repo)
+    events = Log(repo=reg.repo_id, family=reg.family_id)
+    events.session_start(0)
+    events.prompt(1, "A")
+    events.search(10, "where is the thing", A)
+    events.grep(20, "thing")
+    for ev in events.events:
+        assert usagelog.append(ev)
+    # A reader must not need the writers' lock file, nor make one.
+    (home / "logs" / "usage.lock").unlink()
+
+    def tree():
+        return sorted((str(p.relative_to(home)), p.stat().st_size)
+                      for p in home.rglob("*"))
+    before = tree()
+    # The real launcher sets PYTHONPATH itself, so the tripwire comes in
+    # through the `python3` it finds on PATH: a wrapper that adds the
+    # tripwire directory and runs the interpreter of this test run.
+    block_dir = env["PYTHONPATH"].split(os.pathsep)[0]
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python3").write_text(
+        '#!/bin/sh\nPYTHONPATH="%s:$PYTHONPATH" exec "%s" "$@"\n'
+        % (block_dir, sys.executable))
+    (shim / "python3").chmod(0o755)
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+    # the fixture log has a fixed date: a wide window keeps it in view
+    r = subprocess.run([str(ROOT / "bin" / "code-search"), *argv,
+                        "--days", "3650"], cwd=repo,
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert r.stderr == ""
+    assert "1 searches" in r.stdout or '"searches": 1' in r.stdout \
+        or "episode 1 of 1" in r.stdout, r.stdout
+    assert "LOADED" in log.read_text(), "tripwire was not in the CLI process"
+    assert _blocked(log) == []
+    # no daemon was started, and nothing was written under the home
+    assert not (home / "daemon.sock").exists()
+    assert not (home / "daemon.pid").exists()
+    assert tree() == before

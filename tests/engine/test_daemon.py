@@ -1018,6 +1018,144 @@ def test_real_search_writes_full_v2_record(daemon, tmp_path):
     assert [c["block"] for c in recs[1]["candidates"]] == [1, None]
 
 
+# ---- replay (insights and eval; spec 4.7) ------------------------------------
+class _FakeReplayRI(_FakeTraceRI):
+    def __init__(self, results=None, raises=None):
+        super().__init__(results)
+        self.raises = raises
+        self.calls = []
+
+    def search(self, query, n_results=5, all_files=False, use_bm25=False,
+               trace=None, replay_bm25=False):
+        self.calls.append((query, n_results, all_files, use_bm25, replay_bm25))
+        if self.raises is not None:
+            raise self.raises
+        return super().search(query, n_results, all_files, use_bm25, trace)
+
+
+def test_replay_returns_ranked_candidates_without_text(monkeypatch, tmp_path):
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    registry_before = paths.registry_path().read_bytes()
+    resp = d.handle({"cmd": "replay", "repo": str(repo), "query": "idle exit",
+                     "n_results": 3, "all_files": False, "use_bm25": True})
+    assert resp == {"ok": True, "candidates": [
+        {"rank": 1, "path": "b.py", "start_line": 1, "end_line": 10,
+         "returned": True, "file_type": "prod", "lang": "python"},
+        {"rank": 2, "path": "a.py", "start_line": 30, "end_line": 40,
+         "returned": True, "file_type": "prod", "lang": "python"},
+        {"rank": 3, "path": "a.py", "start_line": 41, "end_line": 50,
+         "returned": True, "file_type": "prod", "lang": "python"},
+        {"rank": 4, "path": "c.py", "start_line": 1, "end_line": 5,
+         "returned": False, "file_type": "prod", "lang": "python"}]}
+    assert "CHUNKTEXTCANARY" not in json.dumps(resp)
+    assert ri.calls == [("idle exit", 3, False, True, True)]
+    # read-only: no usage record, no logging thread, nothing queued
+    with d._handlers_lock:
+        assert not d._handlers
+    assert not paths.usage_log_path().exists()
+    assert d.queue.pending() == [] and not d.queue.active()
+    assert paths.registry_path().read_bytes() == registry_before
+    # defaults
+    d.handle({"cmd": "replay", "repo": str(repo), "query": "q"})
+    assert ri.calls[-1] == ("q", 5, False, False, True)
+    d.queue.stop()
+
+
+def test_replay_never_registers_a_worktree_or_queues_an_index(monkeypatch,
+                                                             tmp_path):
+    from engine import registry
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    wt = tmp_path / "wt"
+    _git("worktree", "add", str(wt), "-b", "feat", "-q", cwd=repo)
+    before = paths.registry_path().read_bytes()
+    # an unregistered worktree of an enabled family: a search would register
+    # it and queue its first index, replay does neither
+    assert d.handle({"cmd": "replay", "repo": str(wt), "query": "q"}) \
+        == {"ok": False, "error": "not enabled"}
+    assert d.handle({"cmd": "replay", "repo": str(tmp_path), "query": "q"}) \
+        == {"ok": False, "error": "not enabled"}
+    assert paths.registry_path().read_bytes() == before
+    assert not registry.resolve(wt).registered
+    assert d.queue.pending() == [] and not d.queue.active()
+    assert ri.calls == []
+    d.queue.stop()
+
+
+def test_replay_statuses(monkeypatch, tmp_path):
+    from engine.repo_index import IndexMissingError, ReplayBM25Unavailable
+
+    class Empty:
+        def count(self):
+            return 0
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, Empty())
+    req = {"cmd": "replay", "repo": str(repo), "query": "q", "use_bm25": True}
+    # never indexed in this daemon's lifetime: a search would queue the first
+    # index, replay only reports
+    assert d.handle(req) == {"ok": False, "status": "empty"}
+    assert d.queue.pending() == [] and not d.queue.active()
+    d.queue._pending.add(reg.repo_id)
+    assert d.handle(req) == {"ok": False, "status": "warming"}
+    d.queue._pending.discard(reg.repo_id)
+    d.queue._failed[reg.repo_id] = "ValueError: boom"
+    assert d.handle(req) == {"ok": False, "status": "index_error"}
+    del d.queue._failed[reg.repo_id]
+
+    d.indexes[reg.repo_id] = _FakeReplayRI(raises=ReplayBM25Unavailable("x"))
+    assert d.handle(req) == {"ok": False, "status": "bm25_unavailable"}
+    d.indexes[reg.repo_id] = _FakeReplayRI(raises=IndexMissingError("x"))
+    assert d.handle(req) == {"ok": False, "status": "warming"}
+
+    # model not loaded: warming, or index_error after a failed load
+    d.indexes[reg.repo_id] = _FakeReplayRI()
+    d.model_ready.clear()
+    monkeypatch.setattr(d, "_ensure_model_async", lambda: None)
+    assert d.handle(req) == {"ok": False, "status": "warming"}
+    d.model_error = "OSError: offline"
+    assert d.handle(req) == {"ok": False, "status": "index_error"}
+    assert not paths.usage_log_path().exists()
+    d.queue.stop()
+
+
+def test_real_replay_with_bm25_writes_nothing(daemon, tmp_path):
+    from engine import registry
+    repo = make_repo(tmp_path)
+    (repo / "auth.py").write_text("def authenticate(u, p):\n    return True\n")
+    _git("add", ".", cwd=repo)
+    reg = registry.enable(repo)
+    assert _req({"cmd": "watch", "repo": str(repo),
+                 "session_pid": os.getpid()})["ok"]
+    # wait for the first index through a (logged) search
+    assert _req({"cmd": "search", "repo": str(repo), "query": "warm up"})["ok"]
+    idx = paths.index_dir(reg.repo_id)
+    before = sorted(str(p.relative_to(idx)) for p in idx.rglob("*"))
+    assert "bm25_corpus.json" not in before
+
+    for use_bm25 in (False, True):
+        resp = _req({"cmd": "replay", "repo": str(repo),
+                     "query": "authenticate", "n_results": 5,
+                     "all_files": False, "use_bm25": use_bm25})
+        assert resp["ok"], resp
+        assert [c["rank"] for c in resp["candidates"]] \
+            == list(range(1, len(resp["candidates"]) + 1))
+        assert "auth.py" in [c["path"] for c in resp["candidates"]]
+        for c in resp["candidates"]:
+            assert set(c) == {"rank", "path", "start_line", "end_line",
+                              "returned", "file_type", "lang"}
+        assert "return True" not in json.dumps(resp)
+    assert sorted(str(p.relative_to(idx)) for p in idx.rglob("*")) == before
+
+    # the replay's in-memory BM25 is not the search's: a real --bm25 search
+    # in the same daemon still has no corpus to fuse
+    assert _req({"cmd": "search", "repo": str(repo), "query": "authenticate",
+                 "use_bm25": True})["ok"]
+    recs = _search_records(want=2)
+    assert [r["query"] for r in recs] == ["warm up", "authenticate"]
+    assert recs[1]["settings"]["use_bm25"] is True
+    assert recs[1]["settings"]["bm25_active"] is False
+
+
 # ---- review round ----------------------------------------------------------
 def test_search_record_query_has_no_outside_paths(monkeypatch, tmp_path):
     d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, _FakeTraceRI())
@@ -1094,3 +1232,144 @@ def test_stored_query_equals_the_hook_search_pattern(monkeypatch, tmp_path,
     assert seg["pattern"] == rec["query"]
     if any(w.startswith(("/", "~", "..")) for w in " ".join(words).split()):
         assert "<abs>" in rec["query"]
+
+
+@pytest.mark.parametrize("change", [
+    {"query": None}, {"query": 7}, {"query": ""}, {"query": ["q"]},
+    {"query": "q" * 4097}, {"repo": None}, {"repo": 7}, {"repo": ""},
+    {"n_results": "5"}, {"n_results": 0}, {"n_results": -1},
+    {"n_results": 51}, {"n_results": 1000000}, {"n_results": 2.5},
+    {"n_results": True}, {"n_results": None}, {"all_files": "yes"},
+    {"all_files": 1}, {"use_bm25": "CANARYVALUE"}, {"use_bm25": None},
+])
+def test_replay_refuses_a_bad_request_with_a_fixed_error(monkeypatch,
+                                                         tmp_path, change):
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    req = dict({"cmd": "replay", "repo": str(repo), "query": "q"}, **change)
+    assert d.handle(req) == {"ok": False, "error": "bad request"}
+    assert ri.calls == []
+    missing = {"cmd": "replay", "repo": str(repo)}
+    assert d.handle(missing) == {"ok": False, "error": "bad request"}
+    assert d.handle({"cmd": "replay", "query": "q"}) == {
+        "ok": False, "error": "bad request"}
+    # the bounds themselves are fine
+    assert d.handle(dict(req, repo=str(repo), query="q" * 4096,
+                         n_results=50, all_files=True, use_bm25=True))["ok"]
+    assert d.handle({"cmd": "replay", "repo": str(repo), "query": "q",
+                     "n_results": 1})["ok"]
+    d.queue.stop()
+
+
+def test_prune_loop_drops_idle_replay_caches(monkeypatch, tmp_path):
+    class Counting(_FakeReplayRI):
+        dropped = 0
+
+        def drop_idle_replay_bm25(self):
+            Counting.dropped += 1
+    ri = Counting()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    assert d.indexes[reg.repo_id] is ri
+    waits = iter([False, True])
+    monkeypatch.setattr(d.shutting_down, "wait", lambda t: next(waits))
+    monkeypatch.setattr(d, "_persist_watches", lambda: None)
+    d.prune_loop()
+    assert Counting.dropped == 1
+    d.queue.stop()
+
+# ---- insights against the daemon's own request handling ----------------------
+# Here and not in test_insights_contract.py: that file also runs on the
+# stdlib side alone (Python 3.9 in CI), where the daemon cannot be imported.
+from engine import client, insights                        # noqa: E402
+from tests.engine.test_insights_contract import (          # noqa: E402,F401
+    Log, SESSION, START, assert_vocabulary, home, run, write)
+
+
+class _TargetRI:
+    """Stands in for RepoIndex inside a real Daemon object."""
+
+    def __init__(self):
+        self.queries = []
+
+    def count(self):
+        return 7
+
+    def search(self, query, n_results=5, all_files=False, use_bm25=False,
+               trace=None, replay_bm25=False):
+        self.queries.append(query)
+        trace.update(candidates=[{
+            "rank": 1, "path": "target.py" if query == "beta" else "no.py",
+            "start_line": 1, "end_line": 9, "returned": True,
+            "file_type": "prod", "lang": "python"}])
+        return []
+
+
+@pytest.fixture
+def real_daemon(home, monkeypatch):
+    """The daemon's own request handling, in this process: client.request
+    goes straight to Daemon.handle."""
+    from engine import daemon as daemon_mod
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    ri = d.indexes[home.repo_id] = _TargetRI()
+    d.answers = []
+
+    def request(payload, timeout=30.0):
+        resp = d.handle(payload)
+        if payload["cmd"] == "replay":
+            d.answers.append((payload["query"], resp))
+        return resp
+    monkeypatch.setattr(client, "request", request)
+    monkeypatch.setattr(client, "ensure_daemon", lambda: pytest.fail(
+        "insights must never start the daemon"))
+    yield d, ri
+    d.queue.stop()
+
+
+@pytest.mark.parametrize("text", ["", "x" * 4097], ids=["empty", "long"])
+def test_the_daemon_refuses_the_text_and_that_is_a_skip(home, real_daemon,
+                                                        text):
+    d, ri = real_daemon
+    replay = insights._daemon_replay()
+    assert replay(home.repo_id, text, False) == insights.SKIPPED
+    assert d.answers == [(text, {"ok": False, "error": "bad request"})]
+    assert replay(home.repo_id, "beta", False)[0]["path"] == "target.py"
+    assert ri.queries == ["beta"]
+
+
+@pytest.mark.parametrize("text", ["", "x" * 4097], ids=["empty", "long"])
+def test_empty_or_too_long_pattern_keeps_under_use_evaluated(
+        home, real_daemon, capsys, text):
+    """One thrash episode whose pattern the daemon would refuse must not
+    turn the finding into "not evaluated (replay unavailable)"."""
+    d, ri = real_daemon
+    log = Log(session=SESSION, repo=home.repo_id, family=home.family_id,
+              start=START)
+    log.session_start(0)
+    for i in range(22):
+        at = 1000 * (i + 1)
+        log.prompt(at, "P%d" % i)
+        log.grep(at + 5, text if i < 2 else "alpha")
+        log.glob(at + 6, "gamma" if i < 2 else "beta")
+        log.grep(at + 7, "delta")
+        log.edit(at + 20, "target.py")
+    write(log)
+    rc, out, err = run(capsys)
+    assert rc == 0 and err == ""
+    assert "not evaluated" not in out and "replay unavailable" not in out
+    assert ("  2 episodes left out: one of their calls cannot be replayed "
+            "as stored (a term was\n    removed at capture, or it is empty "
+            "or too long).") in out
+    assert "replay: 4 of 4 queries replayed, 1 excluded (not replayable " \
+           "as stored)" in out
+    assert_vocabulary(out)
+    # nothing the daemon refuses was sent
+    assert text not in [q for q, _ in d.answers]
+    assert all(resp["ok"] for _, resp in d.answers)
+    rc, out, err = run(capsys, "--json")
+    rep = json.loads(out)
+    assert rep["counts"]["unclear_reasons"]["replay_excluded"] == 2
+    assert rep["counts"]["unclear_reasons"]["replay_unavailable"] == 0
+    under = [f for f in rep["findings"] if f["id"] == "under_use"][0]
+    assert under["values"]["evaluated"] is True
+    assert (under["values"]["n"], under["values"]["excluded"]) == (20, 2)

@@ -14,8 +14,8 @@ import sys
 import time
 from pathlib import Path
 
-from engine import (client, migrate, offline, paths, registry, repoident,
-                    setup_venv)
+from engine import (client, migrate, offline, paths, registry,
+                    repoident, setup_venv)
 
 
 def _ensure_setup() -> bool:
@@ -530,6 +530,33 @@ def cmd_doctor(args) -> int:
     return 1 if failed else 0
 
 
+def cmd_insights(args) -> int:
+    """Usage report from the local log. Read-only and local: it never starts
+    the daemon and sends nothing anywhere. Any failure prints one fixed
+    sentence: a traceback or an exception text could quote the log."""
+    try:
+        # imported here: no other subcommand pays for it or depends on it
+        from engine import insights
+        return insights.run(args)
+    except Exception:
+        print(INSIGHTS_ERROR, file=sys.stderr)
+        return 1
+
+
+# The same sentence as insights.INTERNAL_ERROR, for when the import fails.
+INSIGHTS_ERROR = "code-search insights: internal error, no report produced"
+
+
+def _int_between(low, high):
+    def parse(text):
+        value = int(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(
+                "must be between %d and %d" % (low, high))
+        return value
+    return parse
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="code-search")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -553,12 +580,20 @@ def main(argv=None) -> int:
     sub.add_parser("setup")
     drp = sub.add_parser("doctor")
     drp.add_argument("--json", action="store_true")
+    ip = sub.add_parser("insights")
+    ip.add_argument("--repo", action="store_true")
+    ip.add_argument("--days", type=_int_between(1, 3650), default=30)
+    ip.add_argument("--json", action="store_true")
+    ip.add_argument("--no-replay", action="store_true")
+    ip.add_argument("--episodes", action="store_true")
+    ip.add_argument("--limit", type=_int_between(1, 1000000), default=20)
 
     args = p.parse_args(argv)
     return {"search": cmd_search, "enable": cmd_enable,
             "disable": cmd_disable, "status": cmd_status,
             "reindex": cmd_reindex, "gc": cmd_gc,
-            "setup": cmd_setup, "doctor": cmd_doctor}[args.cmd](args)
+            "setup": cmd_setup, "doctor": cmd_doctor,
+            "insights": cmd_insights}[args.cmd](args)
 
 
 if __name__ == "__main__":
