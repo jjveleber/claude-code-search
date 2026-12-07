@@ -153,11 +153,30 @@ code-search tune --reset    # go back to the settings from before tuning
 code-search tune --days 30  # use the last 30 days of the log (default 90)
 ```
 
-It only proposes. A setting is named the winner only when the evidence is there: at least 50 distinct queries from at least 10 sessions, a gain of at least 0.03 in mean reciprocal rank, a 95% interval for that gain that stays above zero (resampled by episode), and no drop in the share of queries whose target is returned. Otherwise it says there is not enough data or not enough evidence, and proposes nothing.
+It only proposes. A setting is named the winner only when the evidence is there:
 
-How to read it: the benchmark is built from results the current settings produced, so it favours them. Every setting, the current one included, is replayed against the index as it is today, not as it was when each search ran. Result count, chunk merging and chunk size are not tuned in this release. A stored query in which a path was replaced by `<abs>` is never replayed.
+- at least 50 queries from at least 20 sessions, with no single session supplying more than 40% of them;
+- a gain of at least 0.03 in mean reciprocal rank, and no drop in the share of queries whose target is returned;
+- the gain stays above zero when the largest session is left out;
+- an interval for the gain that stays above zero. It is resampled by session, and because the best of several settings is picked, it is wider than a plain 95% interval (the 2.5% level is divided by the number of settings compared). The output labels it "adjusted for N settings".
 
-`--apply` writes the winner into this repo's entry in `~/.code-search/registry.json` (`bm25`, `search.bm25_weight`, and `search.tuned` with the date, the numbers and the previous values) and prints the old and the new values. From then on every search in that repo uses them, and each search record logs the settings it used. If BM25 was turned on, a reindex is queued to build the keyword corpus from the index; nothing is embedded again. `--reset` puts back the values the repo had before tuning.
+Otherwise it says there is not enough data or not enough evidence, and proposes nothing. Even so, on pure noise a rule like this proposes a winner now and then (about 2.5% of runs in our simulation), so treat a small gain as a hint, not a proof.
+
+How to read it:
+
+- A target that a past search itself returned favours the setting that search ran under. Such searches count only if they ran under the current settings; the rest are left out and counted ("searches left out: made under different settings"). This matters after `--apply` or `--reset`, and for searches run with `--bm25`. So right after a change there may be too little data for a while.
+- The first note in the output gives two counts: queries scored on a file the current settings returned (these favour the current settings), and queries scored on a file edited after a search that did not return it (these count against whatever setting was in use then).
+- Every setting, the current one included, is replayed against the index as it is today, not as it was when each search ran. Files changed since then can move the numbers, and not every setting by the same amount. A file that the edit itself created is never used as a target.
+- At most the newest 300 queries are replayed. A stored query in which a path was replaced by `<abs>`, or one longer than 4096 characters, is never replayed. A long run prints a progress count on stderr.
+- Result count, chunk merging and chunk size are not tuned in this release.
+
+`--apply` writes the winner into this repo's entry in `~/.code-search/registry.json` (`bm25`, `search.bm25_weight`, and `search.tuned` with the date, the numbers and the previous values) and prints the old and the new values. From then on every search in that repo uses them, and each search record logs the settings it used. When BM25 is turned on or off, a reindex is queued in every worktree of the repo: on, it builds the keyword corpus from the index; off, it removes the stored corpus so that it cannot go stale. Nothing is embedded again. If the daemon is not running, the output says so, and the reindex happens at the next session start (or run `code-search reindex`).
+
+`--reset` puts back the values the repo had before tuning. Two things to know: it returns to the settings from before the first `--apply`, even if you ran `code-search enable --bm25` later (run that again after the reset if you want BM25 on). And a `search.bm25_weight` you set by hand in the registry, without a `tuned` record, is not restored: after a reset the weight is 1.0. A weight in the registry must be a number above 0 and at most 100; anything else counts as 1.0.
+
+With BM25 off for a repo, `code-search search --bm25` has no keyword corpus to use and runs semantic-only, as in a repo that never had BM25.
+
+Ctrl-C stops `tune` with one line and exit status 130. The line says whether anything was written.
 
 The output holds numbers and setting names only: no query, no file path, no repo name. `tune` never starts the daemon (with enough data and no daemon it says so), opens no network connection, and replay writes nothing to the usage log.
 

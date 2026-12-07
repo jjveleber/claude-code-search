@@ -1321,8 +1321,7 @@ def test_replay_accepts_bm25_weight(monkeypatch, tmp_path):
     ri = _FakeReplayRI()
     d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
     req = {"cmd": "replay", "repo": str(repo), "query": "q", "use_bm25": True}
-    for sent, used in ((2.0, 2.0), (0.5, 0.5), (1, 1.0), (None, 1.0),
-                       ("2.0", 1.0), (0, 1.0), (-1.0, 1.0), (True, 1.0)):
+    for sent, used in ((2.0, 2.0), (0.5, 0.5), (1, 1.0), (100, 100.0)):
         assert d.handle(dict(req, bm25_weight=sent))["ok"]
         assert ri.weights[-1] == used and isinstance(ri.weights[-1], float)
     assert d.handle(req)["ok"] and ri.weights[-1] == 1.0
@@ -1333,6 +1332,60 @@ def test_replay_accepts_bm25_weight(monkeypatch, tmp_path):
     assert ri.calls[-1][3] is False
     assert not paths.usage_log_path().exists()
     d.queue.stop()
+
+
+def test_replay_refuses_a_bad_bm25_weight(monkeypatch, tmp_path):
+    """Spec 4.7: a bad argument is a bad request. A weight silently turned
+    into 1.0 would be scored under the label of the weight asked for."""
+    ri = _FakeReplayRI()
+    d, repo, reg = _inproc_daemon(monkeypatch, tmp_path, ri)
+    req = {"cmd": "replay", "repo": str(repo), "query": "q", "use_bm25": True}
+    for bad in (None, "2.0", 0, -1.0, True, False, [2.0], 100.5, 10 ** 400,
+                float("nan"), float("inf")):
+        assert d.handle(dict(req, bm25_weight=bad)) == {
+            "ok": False, "error": "bad request"}, bad
+        # ... also when BM25 is not asked for
+        assert d.handle(dict(req, use_bm25=False, bm25_weight=bad)) == {
+            "ok": False, "error": "bad request"}, bad
+    assert ri.calls == []
+    d.queue.stop()
+
+
+def test_index_job_reads_the_bm25_flag_when_it_runs(monkeypatch, tmp_path):
+    """A queued job absorbs later submits for the same repo. If it kept the
+    flag from queue time, the reindex that `tune --apply` or `--reset` asks
+    for could run with the old value and leave a stale corpus (or none)."""
+    from engine import daemon as daemon_mod, registry, repoident
+    monkeypatch.setenv("CODE_SEARCH_HOME", str(tmp_path / "csh"))
+    repo = make_repo(tmp_path)
+    reg = registry.enable(repo)
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    ran = []
+    monkeypatch.setattr(daemon_mod.RepoIndex, "index",
+                        lambda self, use_bm25=False: ran.append(use_bm25))
+    gate, started = threading.Event(), threading.Event()
+    d.queue.submit("blocker", lambda: (started.set(), gate.wait(5)))
+    assert started.wait(5)
+    root = repoident.repo_root(repo)
+    d._queue_index(reg.repo_id, root, False)      # queued while BM25 is off
+    registry.set_search_settings(repo, True, 1.0, TUNED)
+    d._queue_index(reg.repo_id, root, True)       # absorbed by the first
+    gate.set()
+    d.queue.stop()
+    assert ran == [True]
+    # and the other way round
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    d._queue_index(reg.repo_id, root, True)
+    registry.reset_search_settings(repo)
+    d.queue.stop()
+    assert ran[1:] in ([False], [True])   # (may start before the reset)
+    d = daemon_mod.Daemon()
+    d.model_ready.set()
+    d._queue_index(reg.repo_id, root, True)
+    d.queue.stop()
+    assert ran[-1] is False
 
 
 def test_real_search_after_apply_uses_and_logs_the_applied_settings(

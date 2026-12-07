@@ -16,7 +16,7 @@ import pytest
 
 from engine import cli, client, insights, paths, registry, tune, usagelog
 from tests.engine.test_insights import Log, episodes
-from tests.engine.test_repoident import make_repo
+from tests.engine.test_repoident import _git, make_repo
 
 CANARY = "zqcanary"
 DIR = "zqcanarydir"
@@ -50,9 +50,11 @@ def home(monkeypatch):
     shutil.rmtree(base, ignore_errors=True)
 
 
-def bench_log(reg, sessions=12, per_session=5):
+def bench_log(reg, sessions=20, per_session=3, hits=False, setting=None):
     """`sessions` sessions with `per_session` episodes each: a search that
-    returns one file, then the first edit in another file (the target)."""
+    returns one file, then the first edit in another file (the target).
+    `hits`: the search returns the target itself. `setting`: the (bm25,
+    weight) each search is logged under, default BM25 off."""
     logs = []
     k = 0
     for s in range(sessions):
@@ -62,7 +64,12 @@ def bench_log(reg, sessions=12, per_session=5):
         for i in range(per_session):
             at = 1000 * (i + 1)
             log.prompt(at, "zqcanaryprompt-%d-%d" % (s, i))
-            log.search(at + 10, query(k), OTHER)
+            rec = log.search(at + 10, query(k),
+                             [(target(k), 1, 30)] if hits else OTHER)
+            if setting is not None:
+                rec["settings"].update(use_bm25=setting[0],
+                                       bm25_active=setting[0],
+                                       bm25_weight=setting[1])
             log.edit(at + 300, target(k), 3, 4)
             k += 1
         logs.append(log)
@@ -128,9 +135,9 @@ def family(reg):
 def assert_content_free(reg, out, err):
     for text in (out.lower(), err.lower()):
         for needle in (CANARY, "zq", reg.repo_id, reg.family_id,
-                       str(paths.home()).lower(), "findthing", "target"):
-            assert needle not in text.replace(
-                "target no longer exists", ""), needle
+                       str(paths.home()).lower(), "findthing"):
+            assert needle not in text, needle
+        assert not re.search(r"target\d", text)   # the fixture's file names
 
 
 def assert_vocabulary(text):
@@ -140,6 +147,9 @@ def assert_vocabulary(text):
 
 
 # ---- the benchmark (5.2) ----------------------------------------------------
+OFF = (False, 1.0)
+
+
 def test_benchmark_targets(home):
     root = Path(home.main_path)
     log = Log(repo=home.repo_id, family=home.family_id)
@@ -184,9 +194,8 @@ def test_benchmark_targets(home):
     log.search(8010, "alpha", OTHER)
     log.edit(8030, target(10), 3, 4)
     eps = episodes(log)
-    items, dropped, excluded = tune.build_benchmark(
-        eps, home.family_id, root)
-    assert (dropped, excluded) == (1, 1)
+    items, counts = tune.build_benchmark(eps, home.family_id, root, OFF)
+    assert counts == {"dropped": 1, "excluded": 1, "other": 0, "capped": 0}
     assert [(it["query"], sorted(it["targets"])) for it in items] == [
         ("alpha", [target(2)]), ("beta", [target(3), target(4)]),
         ("gamma", [target(6)]), ("alpha", [target(10)])]
@@ -194,7 +203,8 @@ def test_benchmark_targets(home):
     assert {it["session_id"] for it in items} == {"sess-1"}
     assert all(it["all_files"] is False for it in items)
     # another family's episodes are not in this benchmark
-    assert tune.build_benchmark(eps, "f" * 16, root) == ([], 0, 0)
+    assert tune.build_benchmark(eps, "f" * 16, root, OFF) == ([], dict(
+        counts, dropped=0, excluded=0))
 
 
 def test_benchmark_all_files_is_part_of_the_item(home):
@@ -204,8 +214,8 @@ def test_benchmark_all_files_is_part_of_the_item(home):
         rec = log.search(1000 * i + 10, "alpha", OTHER)
         rec["settings"]["all_files"] = all_files
         log.edit(1000 * i + 30, target(1), 1, 2)
-    items, _, _ = tune.build_benchmark(episodes(log), home.family_id,
-                                       home.main_path)
+    items, _ = tune.build_benchmark(episodes(log), home.family_id,
+                                    home.main_path, OFF)
     assert [it["all_files"] for it in items] == [False, True]
 
 
@@ -215,15 +225,105 @@ def test_benchmark_never_looks_outside_the_repo(home):
         log.prompt(1000 * i, "P%d" % i)
         log.search(1000 * i + 10, "alpha %d" % i, OTHER)
         log.edit(1000 * i + 30, path, 1, 2)
-    assert tune.build_benchmark(episodes(log), home.family_id,
-                                home.main_path) == ([], 2, 0)
+    items, counts = tune.build_benchmark(episodes(log), home.family_id,
+                                         home.main_path, OFF)
+    assert (items, counts["dropped"]) == ([], 2)
+
+
+def _logged(log, at, name, chunks, setting=None, then=None):
+    """One episode: a search logged under `setting`, then an edit."""
+    log.prompt(at, "P%d" % at)
+    rec = log.search(at + 10, name, chunks)
+    if setting is not None:
+        rec["settings"].update(setting)
+    log.edit(at + 30, then, 1, 2)
+    return rec
+
+
+ON = {"use_bm25": True, "bm25_active": True, "bm25_weight": 1.0}
+
+
+def test_a_target_from_results_counts_only_under_the_settings_that_ran(home):
+    """A target the logged search itself returned favours the setting that
+    was live then. Such an item is kept only when that setting is the
+    current one; a file edited without being returned is kept always."""
+    log = Log(repo=home.repo_id, family=home.family_id)
+    hit = lambda k: [(target(k), 1, 30)]
+    _logged(log, 0, "hit off", hit(1), None, target(1))
+    _logged(log, 1000, "hit on", hit(2), ON, target(2))
+    _logged(log, 2000, "hit on heavy", hit(3), dict(ON, bm25_weight=2.0),
+            target(3))
+    # asked for with --bm25 in a repo without a corpus: a semantic search
+    _logged(log, 3000, "hit flag only", hit(4),
+            dict(ON, bm25_active=False), target(4))
+    _logged(log, 4000, "miss on", OTHER, ON, target(5))
+    _logged(log, 5000, "miss off", OTHER, None, target(6))
+    # the record does not say what ran: it matches no setting
+    _logged(log, 6000, "hit unknown", hit(7),
+            {"use_bm25": True, "bm25_active": "zq"}, target(7))
+    _logged(log, 7000, "hit bad weight", hit(8),
+            dict(ON, bm25_weight=10 ** 400), target(8))
+    # credited by an open instead of the first edit: the same rule
+    log.prompt(8000, "open")
+    log.search(8010, "open on", hit(9))["settings"].update(ON)
+    log.read(8020, target(9))
+    eps = episodes(log)
+
+    def kept(incumbent):
+        items, counts = tune.build_benchmark(eps, home.family_id,
+                                             home.main_path, incumbent)
+        assert all(it["from_results"] is it["query"].startswith(("hit",
+                                                                 "open"))
+                   for it in items)
+        return [it["query"] for it in items], counts["other"]
+    misses = ["miss on", "miss off"]
+    assert kept((False, 1.0)) == (
+        ["hit off", "hit flag only"] + misses, 5)
+    assert kept((True, 1.0)) == (["hit on"] + misses + ["open on"], 5)
+    assert kept((True, 2.0)) == (["hit on heavy"] + misses, 6)
+    assert kept((True, 0.5)) == (misses, 7)
+    # with BM25 off the stored weight plays no part
+    assert kept((False, 2.0)) == kept((False, 1.0))
+
+
+def test_queries_the_daemon_would_refuse_and_created_targets_are_excluded(
+        home):
+    log = Log(repo=home.repo_id, family=home.family_id)
+    _logged(log, 0, "fine", OTHER, None, target(1))
+    _logged(log, 1000, "q" * 4096, OTHER, None, target(2))    # the limit
+    _logged(log, 2000, "q" * 4097, OTHER, None, target(3))
+    _logged(log, 3000, "   ", OTHER, None, target(4))
+    _logged(log, 4000, "", OTHER, None, target(5))
+    # the first edit created the target: no search could have returned it
+    log.prompt(5000, "new")
+    log.search(5010, "made new", OTHER)
+    log.edit(5030, target(6), created=True, tool="Write")
+    items, counts = tune.build_benchmark(episodes(log), home.family_id,
+                                         home.main_path, OFF)
+    assert [len(it["query"]) for it in items] == [4, 4096]
+    assert counts == {"dropped": 0, "excluded": 4, "other": 0, "capped": 0}
+
+
+def test_only_the_newest_items_are_kept(home, monkeypatch):
+    monkeypatch.setattr(tune, "MAX_ITEMS", 4)
+    log = Log(repo=home.repo_id, family=home.family_id)
+    for i in range(7):
+        _logged(log, 1000 * i, "alpha %d" % i, OTHER, None, target(i))
+    items, counts = tune.build_benchmark(episodes(log), home.family_id,
+                                         home.main_path, OFF)
+    assert [it["query"] for it in items] == ["alpha %d" % i
+                                             for i in (3, 4, 5, 6)]
+    assert counts["capped"] == 3
 
 
 # ---- scoring (5.3) --------------------------------------------------------------
-def items_for(n, episode=lambda i: i):
+def items_for(n, session=lambda i: i):
+    """n items, each in a session of its own unless `session` says more."""
     return [{"query": "q%d" % i, "all_files": False,
-             "targets": frozenset({"t.py"}), "episode": episode(i),
-             "session_id": "s%d" % (i % 12)} for i in range(n)]
+             "targets": frozenset({"t.py"}), "episode": i,
+             "session_id": "s%d" % session(i),
+             "cluster": "s%d" % session(i), "t": float(i),
+             "from_results": False} for i in range(n)]
 
 
 def by_rank(rank):
@@ -234,34 +334,55 @@ def by_rank(rank):
     return replay
 
 
-def test_score_against_a_fake_replay():
-    items = items_for(4)
-    seen = []
-
-    def replay(q, all_files, use_bm25, weight):
-        seen.append((q, all_files, use_bm25, weight))
-        i = int(q[1:])
-        if i == 3:                    # in the list, but not returned
-            return [{"rank": 6, "path": "t.py", "returned": False}]
-        if i == 2:                    # twice: the first one counts
-            return [{"rank": 2, "path": "t.py", "returned": True},
-                    {"rank": 4, "path": "t.py", "returned": True}]
-        return cands("t.py", 1 if i == 0 else None)
-    rrs = tune.score((True, 2.0), items, replay)
-    assert rrs == [1.0, 0.0, 0.5, 0.0]
-    assert seen[0] == ("q0", False, True, 2.0) and len(seen) == 4
-    row = tune._row((True, 2.0), rrs)
+def test_score_of_one_item():
+    (item,) = items_for(1)
+    # in the list, but not returned
+    assert tune.score(item, [{"rank": 6, "path": "t.py",
+                              "returned": False}]) == 0.0
+    # twice: the first one counts
+    assert tune.score(item, [{"rank": 2, "path": "t.py", "returned": True},
+                             {"rank": 4, "path": "t.py",
+                              "returned": True}]) == 0.5
+    assert tune.score(item, cands("t.py", 1)) == 1.0
+    assert tune.score(item, cands("t.py", None)) == 0.0
+    row = tune._row((True, 2.0), [1.0, 0.0, 0.5, 0.0])
     assert (row["mrr"], row["hit"], row["top1"]) == (0.375, 0.5, 0.25)
-    # an unavailable or failed replay is not a score
-    assert tune.score((True, 1.0), items,
-                      lambda *a: "bm25_unavailable") == "bm25_unavailable"
-    assert tune.score((False, 1.0), items, lambda *a: None) is None
     # whatever comes back, nothing raises
     for junk in (["zq", 7, None], [{"rank": "1", "path": "t.py",
                                     "returned": True}],
                  [{"rank": True, "path": "t.py", "returned": True}],
                  [{"rank": 0, "path": "t.py", "returned": True}]):
-        assert tune.score((False, 1.0), items, lambda *a: junk) == [0.0] * 4
+        assert tune.score(item, junk) == 0.0
+
+
+def test_every_setting_of_one_query_is_replayed_before_the_next_query():
+    """Items outside, settings inside: a reindex in the middle of a run
+    cannot put two settings of the same query on different index states."""
+    seen = []
+
+    def replay(q, all_files, use_bm25, weight):
+        seen.append((q, all_files, use_bm25, weight))
+        return cands("t.py", 1)
+    assert tune.evaluate(items_for(3), (False, 1.0), replay) is not None
+    assert seen[:4] == [("q0", False, False, 1.0), ("q0", False, True, 0.5),
+                        ("q0", False, True, 1.0), ("q0", False, True, 2.0)]
+    assert [q for q, *_ in seen] == ["q0"] * 4 + ["q1"] * 4 + ["q2"] * 4
+
+
+def test_a_refused_query_is_skipped_for_every_setting():
+    def replay(q, all_files, use_bm25, weight):
+        if q == "q7" and use_bm25 and weight == 1.0:
+            return tune.SKIPPED
+        return cands("t.py", 1 if use_bm25 else 3)
+    result = tune.evaluate(items_for(60), (False, 1.0), replay)
+    assert result["skipped"] == 1 and len(result["items"]) == 59
+    assert "q7" not in [it["query"] for it in result["items"]]
+    assert {len(r["rrs"]) for r in result["rows"]} == {59}
+    # every query refused: no rows, nothing proposed, nothing raises
+    result = tune.evaluate(items_for(60), (False, 1.0),
+                           lambda *a: tune.SKIPPED)
+    assert (result["rows"], result["winner"], result["skipped"],
+            result["items"]) == ([], None, 60, [])
 
 
 # ---- choosing a winner (5.4) ---------------------------------------------------
@@ -325,30 +446,141 @@ def test_lower_hit_rate_does_not_win():
         return 5
     result = tune.evaluate(items, (False, 1.0), by_rank(rank))
     row = result["rows"][2]
-    assert row["gain"] > 0.3 and row["ci"][0] > 0
+    assert row["gain"] > 0.3
+    assert tune.bootstrap_ci(items, result["rows"][0]["rrs"], row["rrs"],
+                             tune.ALPHA / 3)[0] > 0
     assert row["hit"] < result["rows"][0]["hit"]
-    assert result["winner"] is None
+    assert row["passes"] is False and result["winner"] is None
 
 
-def test_bootstrap_resamples_episodes_not_items():
+def test_bootstrap_resamples_sessions_not_items():
     def rank(i, bm25, w):
         if i < 10:
             return 1 if bm25 else None   # ten items gain a full point
         return 2
-    # the ten gains spread over ten episodes: a winner
+    # the ten gains spread over ten sessions: a winner
     spread = tune.evaluate(items_for(60), (False, 1.0), by_rank(rank))
     assert spread["winner"] is not None
-    # the same ten gains inside one episode: a resample often leaves that
-    # episode out, the interval reaches 0, no winner
-    one = items_for(60, episode=lambda i: 0 if i < 10 else i)
+    # the same ten gains inside one session (of several episodes): a
+    # resample often leaves that session out, the interval reaches 0
+    one = items_for(60, session=lambda i: 0 if i < 10 else i)
+    assert len({it["episode"] for it in one}) == 60
     packed = tune.evaluate(one, (False, 1.0), by_rank(rank))
     assert packed["winner"] is None
     a, b = packed["rows"][0], packed["rows"][2]
     assert a["mrr"] == spread["rows"][0]["mrr"]
     assert b["gain"] == pytest.approx(spread["rows"][2]["gain"])
-    assert b["ci"][0] == 0.0 and spread["rows"][2]["ci"][0] > 0
+    level = tune.ALPHA / 3
+    ci = tune.bootstrap_ci(one, a["rrs"], b["rrs"], level)
+    assert ci[0] <= 0.0 and spread["rows"][2]["ci"][0] > 0
     # the resampling is seeded: the same input gives the same interval
-    assert tune.bootstrap_ci(one, a["rrs"], b["rrs"]) == b["ci"]
+    assert tune.bootstrap_ci(one, a["rrs"], b["rrs"], level) == ci
+    assert spread["rows"][2]["ci"] == tune.bootstrap_ci(
+        items_for(60), a["rrs"], b["rrs"], level)
+
+
+def test_a_search_without_a_session_is_a_cluster_of_its_own(home):
+    log = Log(repo=home.repo_id, family=home.family_id)
+    for i in range(3):
+        log.prompt(1000 * i, "P%d" % i)
+        log.search(1000 * i + 10, "alpha %d" % i, OTHER)
+        log.edit(1000 * i + 30, target(i), 1, 2)
+    eps = episodes(log)
+    for ep in eps:
+        ep["session_id"] = None
+    items, _ = tune.build_benchmark(eps, home.family_id, home.main_path, OFF)
+    assert len(items) == 3 and len({it["cluster"] for it in items}) == 3
+    # ... and it is no session for the minimum of spec 5.4
+    assert tune.n_sessions(items) == 0
+
+
+def test_the_interval_is_adjusted_for_the_number_of_settings():
+    """Three challengers share the 2.5% level: a gain that clears the plain
+    2.5th percentile but not the corrected one is no winner."""
+    items = items_for(60)
+
+    def rank(i, bm25, w):
+        if i < 16:
+            return 1 if bm25 else 2    # better with BM25
+        if i < 22:
+            return 2 if bm25 else 1    # worse with BM25
+        return 2
+    result = tune.evaluate(items, (False, 1.0), by_rank(rank))
+    cur, row = result["rows"][0], result["rows"][2]
+    assert result["challengers"] == 3
+    plain = tune.bootstrap_ci(items, cur["rrs"], row["rrs"], tune.ALPHA)
+    assert plain[0] > 0                      # the uncorrected test passes
+    assert row["ci"] == tune.bootstrap_ci(items, cur["rrs"], row["rrs"],
+                                          tune.ALPHA / 3)
+    assert row["ci"][0] <= 0 < plain[0] and row["ci"][1] >= plain[1]
+    assert row["passes"] is False and result["winner"] is None
+    # a current weight outside the grid makes four challengers
+    assert tune.evaluate(items, (True, 1.5), by_rank(rank))[
+        "challengers"] == 4
+    # with few sessions the percentiles are too narrow: the interval is
+    # widened, less so as sessions are added (Student's t against normal)
+    assert tune._widening(20, tune.ALPHA / 3) == pytest.approx(1.125, abs=1e-3)
+    assert tune._widening(100, tune.ALPHA / 3) == pytest.approx(1.022,
+                                                                abs=1e-3)
+    assert tune._widening(1, 0.01) == 1.0
+
+
+def test_the_gain_must_hold_without_the_largest_session(monkeypatch):
+    # session 0 holds 20 of 60 items and all of the net gain
+    items = items_for(60, session=lambda i: 0 if i < 20 else i)
+
+    def rank(i, bm25, w):
+        if i < 20:
+            return 1 if bm25 else 2
+        if i < 40:
+            return (1 if bm25 else 2) if i % 2 else (2 if bm25 else 1)
+        return 2
+    cur = [1.0 / rank(i, False, 1.0) for i in range(60)]
+    new = [1.0 / rank(i, True, 1.0) for i in range(60)]
+    assert tune._gain_without_largest(items, cur, new) == 0.0
+    # even with an interval that would pass, such a gain is no winner
+    monkeypatch.setattr(tune, "bootstrap_ci", lambda *a: (0.1, 0.2))
+    result = tune.evaluate(items, (False, 1.0), by_rank(rank))
+    assert result["rows"][2]["gain"] > 0.1
+    assert result["winner"] is None
+    # the same gains with the big session split up: the rule lets it pass
+    spread = tune.evaluate(items_for(60), (False, 1.0), by_rank(rank))
+    assert spread["winner"] is not None
+
+
+def test_evidence_gap():
+    assert tune.evidence_gap(items_for(49)) == "short"
+    assert tune.evidence_gap(items_for(60, session=lambda i: i % 19)) \
+        == "short"
+    assert tune.evidence_gap(items_for(60, session=lambda i: i % 20)) is None
+    # one session with 24 of 60 items (40%) is the most that is allowed
+    assert tune.evidence_gap(
+        items_for(60, session=lambda i: 0 if i < 24 else i)) is None
+    assert tune.evidence_gap(
+        items_for(60, session=lambda i: 0 if i < 25 else i)) == "dominant"
+
+
+def test_noise_rarely_proposes_a_winner():
+    """All four settings drawn from one distribution, with a session effect
+    of its own per setting (the hard case for a clustered test): over 300
+    seeded benchmarks at the minimum size, at most 3% propose a winner."""
+    import random
+    runs, proposed = 300, 0
+    for seed in range(runs):
+        rng = random.Random(seed)
+        items = items_for(60, session=lambda i: i % 20)
+        table = {}
+        for config in [(False, 1.0)] + [(True, w) for w in tune.WEIGHTS]:
+            mood = [rng.uniform(-0.2, 0.2) for _ in range(20)]
+            for i in range(60):
+                p = 0.5 + mood[i % 20]
+                table[i, config] = rng.choice((1, 2, 3)) \
+                    if rng.random() < p else None
+        result = tune.evaluate(
+            items, (False, 1.0),
+            lambda q, a, b, w: cands("t.py", table[int(q[1:]), (b, w)]))
+        proposed += result["winner"] is not None
+    assert proposed <= 0.03 * runs, proposed
 
 
 def test_tie_breaks():
@@ -394,15 +626,16 @@ def test_bm25_unavailable_keeps_the_incumbent():
 def test_below_minimum_data_prints_the_message_and_apply_writes_nothing(
         home, capsys, monkeypatch):
     fake = use(monkeypatch, FakeReplay(helps))
-    write(bench_log(home, sessions=12, per_session=4))     # 48 queries
+    write(bench_log(home, sessions=24, per_session=2))     # 48 queries
     before = tree()
     for argv in ([], ["--apply"]):
         rc, out, err = run(capsys, *argv)
         assert (rc, err) == (0, "")
         assert out == (
-            "code-search tune: not enough data: 48 of 50 queries, 12 of 10 "
+            "code-search tune: not enough data: 48 of 50 queries, 24 of 20 "
             "sessions (0 dropped: target no longer exists; 0 excluded: "
-            "query holds <abs>)\nNothing changed.\n")
+            "query not replayable as stored, or target created by the "
+            "edit)\n" + LEFT_OUT + "Nothing changed.\n")
     assert fake.calls == [] and tree() == before
     assert "search" not in family(home)
 
@@ -410,10 +643,10 @@ def test_below_minimum_data_prints_the_message_and_apply_writes_nothing(
 def test_sessions_are_counted_by_distinct_session_id(home, capsys,
                                                      monkeypatch):
     fake = use(monkeypatch, FakeReplay(helps))
-    write(bench_log(home, sessions=9, per_session=8))      # 72 queries
+    write(bench_log(home, sessions=19, per_session=4))     # 76 queries
     rc, out, err = run(capsys, "--apply")
     assert rc == 0
-    assert "not enough data: 72 of 50 queries, 9 of 10 sessions" in out
+    assert "not enough data: 76 of 50 queries, 19 of 20 sessions" in out
     assert fake.calls == [] and "search" not in family(home)
 
 
@@ -427,25 +660,30 @@ def test_empty_log_is_not_enough_data_and_nothing_is_created(home, capsys):
         assert (rc, err) == (0, "")
         assert_vocabulary(out)
     rc, out, err = run(capsys)
-    assert "not enough data: 0 of 50 queries, 0 of 10 sessions" in out
+    assert "not enough data: 0 of 50 queries, 0 of 20 sessions" in out
     # the read path made no file and no directory (not even a lock file)
     assert listing() == before
 
 
 # ---- the command: proposal only -----------------------------------------------
+LEFT_OUT = ("  0 searches left out: made under different settings\n"
+            "  0 older queries left out: only the newest 300 are replayed\n")
 PROPOSAL = """\
-code-search tune: 60 queries from 12 sessions (0 dropped: target no longer exists; 0 excluded: query holds <abs>)
-note: this benchmark is built from past results and favours the current settings
-note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move every row
+code-search tune: 60 queries from 20 sessions (0 dropped: target no longer exists; 0 excluded: query not replayable as stored, or target created by the edit)
+  0 searches left out: made under different settings
+  0 older queries left out: only the newest 300 are replayed
+note: 0 queries are scored on a target that the current settings returned, which favours the current settings; 60 on a target edited after a search that did not return it, which counts against the settings in use at that time
+note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move a row, and not every setting by the same amount
 
   setting                        MRR    hit@5   top1
   bm25 off (current)             0.33   1.00    0.00
   bm25 on, weight 0.5            1.00   1.00    1.00
-  bm25 on, weight 1.0            1.00   1.00    1.00   <- winner (+0.67 MRR, 95% CI +0.67 to +0.67)
+  bm25 on, weight 1.0            1.00   1.00    1.00   <- winner (+0.67 MRR, interval +0.67 to +0.67, adjusted for 3 settings)
   bm25 on, weight 2.0            1.00   1.00    1.00
   result count: not evaluated
   chunk merging, chunk size: not tunable by replay in this release
 
+note: the winner is the best of 3 settings compared with the current one; the interval is widened to allow for that
 """
 
 
@@ -486,8 +724,8 @@ def test_no_proposal_when_no_setting_helps(home, capsys, monkeypatch):
         assert "  result count: not evaluated\n" in out
         assert out.endswith(
             "not enough evidence: no setting beats the current one by "
-            "+0.03 MRR with a 95% interval above 0 and no lower hit@5\n"
-            + last)
+            "+0.03 MRR with an adjusted interval above 0, no lower hit@5, "
+            "and a gain that holds without the largest session\n" + last)
         assert_vocabulary(out)
     assert tree() == before
 
@@ -504,7 +742,10 @@ def test_bm25_unavailable_is_printed_and_nothing_is_applied(
     assert "bm25 on, weight" not in out
     assert "  bm25 on: not evaluated (bm25 replay unavailable: the index " \
            "is too large to replay without a stored corpus)\n" in out
-    assert out.endswith("no change: current settings stay\n")
+    # nothing was compared, so no sentence about a setting not winning
+    assert out.endswith("\n\nnothing compared: keyword replay was not "
+                        "available\nno change: current settings stay\n")
+    assert "not enough evidence" not in out
     assert tree() == before
     assert_vocabulary(out)
 
@@ -512,7 +753,7 @@ def test_bm25_unavailable_is_printed_and_nothing_is_applied(
 def test_queries_holding_abs_are_excluded_and_never_replayed(
         home, capsys, monkeypatch):
     fake = use(monkeypatch, FakeReplay(helps))
-    logs = bench_log(home, sessions=14, per_session=5)     # 70 queries
+    logs = bench_log(home, sessions=25, per_session=3)     # 75 queries
     n = 0
     for log in logs[:3]:
         for ev in log.events:
@@ -523,17 +764,18 @@ def test_queries_holding_abs_are_excluded_and_never_replayed(
                 seg = ev["bash"]["segments"][0]
                 seg["pattern"] = "<abs> " + seg["pattern"]
     # and two whose target is gone
-    for k in (68, 69):
+    for k in (73, 74):
         (Path(home.main_path) / target(k)).unlink()
     write(logs)
     rc, out, err = run(capsys)
     assert rc == 0
-    assert n == 15
+    assert n == 9
     assert out.startswith(
-        "code-search tune: 53 queries from 11 sessions (2 dropped: target "
-        "no longer exists; 15 excluded: query holds <abs>)\n")
+        "code-search tune: 64 queries from 22 sessions (2 dropped: target "
+        "no longer exists; 9 excluded: query not replayable as stored, or "
+        "target created by the edit)\n")
     assert fake.calls and not any("<abs>" in q for q, *_ in fake.calls)
-    assert len({q for q, *_ in fake.calls}) == 53
+    assert len({q for q, *_ in fake.calls}) == 64
 
 
 def test_days_limits_the_log_that_is_read(home, capsys, monkeypatch):
@@ -542,7 +784,7 @@ def test_days_limits_the_log_that_is_read(home, capsys, monkeypatch):
     rc, out, _ = run(capsys, "--days", "1")
     assert rc == 0 and "not enough data: 0 of 50 queries" in out
     rc, out, _ = run(capsys, "--days", "3650")
-    assert rc == 0 and "60 queries from 12 sessions" in out
+    assert rc == 0 and "60 queries from 20 sessions" in out
     before = tree()
     for days in ("0", "-3", "3651", "99999999999999999999"):
         for flag in ([], ["--apply"], ["--reset"]):
@@ -550,6 +792,135 @@ def test_days_limits_the_log_that_is_read(home, capsys, monkeypatch):
                 2, "", "code-search tune: --days must be between 1 and "
                        "3650\n")
     assert tree() == before
+
+
+def test_searches_made_under_other_settings_are_counted_and_left_out(
+        home, capsys, monkeypatch):
+    """After an apply or a reset (or with --bm25 searches) the log holds
+    results another setting produced: they are not evidence about the
+    current one, and the bias note stays true."""
+    fake = use(monkeypatch, FakeReplay(helps))
+    write(bench_log(home, hits=True, setting=(True, 1.0)))
+    before = tree()
+    rc, out, err = run(capsys, "--apply")
+    assert (rc, err) == (0, "")
+    assert out == (
+        "code-search tune: not enough data: 0 of 50 queries, 0 of 20 "
+        "sessions (0 dropped: target no longer exists; 0 excluded: query "
+        "not replayable as stored, or target created by the edit)\n"
+        "  60 searches left out: made under different settings\n"
+        "  0 older queries left out: only the newest 300 are replayed\n"
+        "Nothing changed.\n")
+    assert fake.calls == [] and tree() == before
+    assert_vocabulary(out)
+    # the same log read with those settings in force: all of it counts
+    registry.set_search_settings(Path(home.main_path), True, 1.0, {})
+    use(monkeypatch, FakeReplay(lambda k, bm25, w: 2))
+    rc, out, err = run(capsys)
+    assert (rc, err) == (0, "")
+    assert "60 queries from 20 sessions" in out
+    assert "\n  0 searches left out: made under different settings\n" in out
+    assert "\nnote: 60 queries are scored on a target that the current " \
+           "settings returned, which favours the current settings; 0 on a " \
+           "target edited after a search that did not return it" in out
+    assert_content_free(home, out, err)
+    assert_vocabulary(out)
+
+
+def test_one_session_must_not_dominate(home, capsys, monkeypatch):
+    """The reviewer's case: one session with most of the queries, all of
+    them gaining, among many small sessions that gain nothing."""
+    fake = use(monkeypatch, FakeReplay(
+        lambda k, bm25, w: 1 if bm25 and k < 30 else 3))
+    big = bench_log(home, sessions=1, per_session=30)
+    small = bench_log(home, sessions=20, per_session=2)
+    for n, log in enumerate(small):       # other sessions, other queries
+        for ev in log.events:
+            ev["session_id"] = "zqcanarysmall-%04d" % n
+            if ev["type"] == "search":
+                ev["query"] += "9"
+            elif ev["type"] == "tool" and ev["tool"] == "Bash":
+                ev["bash"]["segments"][0]["pattern"] += "9"
+    write(big + small)
+    before = tree()
+    rc, out, err = run(capsys, "--apply")
+    assert (rc, err) == (0, "")
+    assert out == (
+        "code-search tune: 70 queries from 21 sessions (0 dropped: target "
+        "no longer exists; 0 excluded: query not replayable as stored, or "
+        "target created by the edit)\n" + LEFT_OUT
+        + "not enough evidence: one session dominates\nNothing changed.\n")
+    assert fake.calls == [] and tree() == before
+    assert_vocabulary(out)
+
+
+def test_a_query_the_daemon_refuses_is_skipped_not_a_failed_run(
+        home, capsys):
+    write(bench_log(home))
+
+    class Refusing(FakeDaemon):
+        def _answer(self, req):
+            if req["cmd"] == "replay" and req["query"].endswith("Thing7"):
+                return {"ok": False, "error": "bad request"}
+            return super()._answer(req)
+    d = Refusing()
+    try:
+        rc, out, err = run(capsys)
+        assert (rc, err) == (0, "")
+        assert out.startswith(
+            "code-search tune: 59 queries from 20 sessions (0 dropped: "
+            "target no longer exists; 0 excluded: query not replayable as "
+            "stored, or target created by the edit)\n" + LEFT_OUT
+            + "  1 queries skipped: the search daemon refused them\n")
+        assert "<- winner (+0.67 MRR" in out
+        assert_vocabulary(out)
+    finally:
+        d.close()
+
+
+def test_a_long_stored_query_does_not_block_tune(home, capsys, monkeypatch):
+    """The reviewer's case: one 5002-character query in the log."""
+    fake = use(monkeypatch, FakeReplay(helps))
+    logs = bench_log(home, sessions=21)
+    for ev in logs[0].events[:4]:
+        if ev["type"] == "search":
+            ev["query"] = "q" * 5001 + "7"
+        elif ev["type"] == "tool" and ev["tool"] == "Bash":
+            ev["bash"]["segments"][0]["pattern"] = "q" * 5001 + "7"
+    write(logs)
+    rc, out, err = run(capsys)
+    assert (rc, err) == (0, "")
+    assert "62 queries from 21 sessions" in out and "; 1 excluded: " in out
+    assert max(len(q) for q, *_ in fake.calls) < 100
+
+
+def test_the_benchmark_is_capped_and_progress_goes_to_stderr(
+        home, capsys, monkeypatch):
+    monkeypatch.setattr(tune, "MAX_ITEMS", 54)
+    clock = Clock()
+    monkeypatch.setattr(tune, "time", clock)
+    fake = FakeReplay(helps)
+
+    def slow(*args):                      # every replay request takes 1 s
+        clock.now += 1
+        return fake(*args)
+    monkeypatch.setattr(tune, "_daemon_replay", lambda root: slow)
+    write(bench_log(home))
+    rc, out, err = run(capsys)
+    assert rc == 0
+    assert "code-search tune: 54 queries from 20 sessions" in out
+    assert "\n  6 older queries left out: only the newest 54 are " \
+           "replayed\n" in out
+    # the oldest six are the ones left out (every session's first search
+    # has the same time here: the first six of those)
+    assert {int(re.search(r"(\d+)$", q).group(1)) for q, *_ in fake.calls} \
+        == set(range(60)) - {0, 3, 6, 9, 12, 15}
+    # four settings a query: 4 s each, so a line after every third query
+    lines = err.splitlines()
+    assert lines[:2] == ["code-search tune: replayed 3 of 54 queries",
+                         "code-search tune: replayed 6 of 54 queries"]
+    assert len(lines) == 17 and lines[-1].endswith(" 51 of 54 queries")
+    assert_vocabulary(err)
 
 
 # ---- --apply and --reset --------------------------------------------------------
@@ -574,8 +945,8 @@ def test_apply_writes_the_keys_of_the_spec_and_prints_previous_values(
     assert out == PROPOSAL + (
         "applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved "
         "in the registry\n"
-        "reindex queued: the BM25 corpus is built from the index, nothing "
-        "is embedded again\n"
+        "reindex queued (worktrees: 1): the BM25 corpus is built from the "
+        "index, nothing is embedded again\n"
         "To undo: code-search tune --reset\n")
     fam = family(home)
     assert set(fam) == {"main_path", "enabled_at", "bm25", "worktrees",
@@ -605,7 +976,7 @@ def test_apply_writes_the_keys_of_the_spec_and_prints_previous_values(
 def test_apply_twice_then_reset_leads_back_to_the_values_before_tuning(
         home, capsys, monkeypatch):
     write(bench_log(home))
-    monkeypatch.setattr(tune, "_queue_reindex", lambda root: None)
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
     use(monkeypatch, FakeReplay(helps))
     assert run(capsys, "--apply")[0] == 0
     first = family(home)
@@ -655,7 +1026,8 @@ def test_reset_keeps_bm25_of_a_repo_enabled_with_bm25(home, capsys,
     registry.enable(Path(home.main_path), bm25=True)
     write(bench_log(home))
     queued = []
-    monkeypatch.setattr(tune, "_queue_reindex", queued.append)
+    monkeypatch.setattr(tune, "_queue_reindex",
+                        lambda family_id, bm25: queued.append(bm25))
     # BM25 off clearly wins here
     use(monkeypatch, FakeReplay(lambda k, bm25, w: 3 if bm25 else 1))
     rc, out, _ = run(capsys, "--apply")
@@ -664,11 +1036,12 @@ def test_reset_keeps_bm25_of_a_repo_enabled_with_bm25(home, capsys,
     assert "  bm25 off                       1.00   1.00    1.00   <- winner" \
         in out
     assert "applied: bm25 on -> off, weight 1.0 -> 1.0; previous" in out
-    assert family(home)["bm25"] is False and queued == []
+    # BM25 was turned off: a reindex removes the stored corpus
+    assert family(home)["bm25"] is False and queued == [False]
     rc, out, _ = run(capsys, "--reset")
     assert out.startswith("reset: bm25 off -> on, weight 1.0 -> 1.0; ")
     assert family(home)["bm25"] is True and "search" not in family(home)
-    assert len(queued) == 1               # the corpus has to catch up
+    assert queued == [False, True]        # and now it is built again
 
 
 def test_reset_needs_no_log_and_no_daemon(home, capsys, monkeypatch):
@@ -700,7 +1073,7 @@ def test_damaged_tuning_record_is_never_put_back_into_use(
         home, capsys, monkeypatch, search):
     """A saved value of the wrong type is not restored by --reset and not
     carried on by --apply, and the output says the record was unreadable."""
-    monkeypatch.setattr(tune, "_queue_reindex", lambda root: None)
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
     reg = registry.load()
     reg["repos"][home.family_id].update(bm25=True, search=search)
     registry.save(reg)
@@ -730,6 +1103,202 @@ def test_damaged_tuning_record_is_never_put_back_into_use(
 
 def _w(weight):
     return "2.0" if weight == 2.0 else "1.0"
+
+
+@pytest.mark.parametrize("search", [
+    {"bm25_weight": 10 ** 400},
+    {"bm25_weight": 2.0, "tuned": {"previous": {
+        "bm25": False, "bm25_weight": 10 ** 400}}},
+    {"bm25_weight": 101}, {"bm25_weight": 1e308}])
+def test_reset_repairs_a_registry_with_a_hostile_weight(home, capsys,
+                                                        monkeypatch, search):
+    """An integer too large for a float once made `registry.resolve` raise
+    for the whole family, and `tune --reset` could not remove it."""
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
+    reg = registry.load()
+    reg["repos"][home.family_id].update(bm25=True, search=search)
+    registry.save(reg)
+    r = registry.resolve(Path(home.main_path))
+    assert (r.bm25, r.bm25_weight) == (True, 1.0 if "tuned" not in search
+                                       else 2.0)
+    rc, out, err = run(capsys, "--reset")
+    assert (rc, err) == (0, "")
+    assert out.startswith("reset: the saved values were unreadable; bm25 "
+                          "stays on, weight ")
+    assert "search" not in family(home)
+    assert_vocabulary(out)
+
+
+def test_previous_is_what_the_registry_holds_at_the_moment_of_the_write(
+        home, capsys, monkeypatch):
+    """`enable --bm25` while the replay runs: the saved `previous` is the
+    entry as loaded under the lock, so a later --reset does not turn the
+    BM25 the user asked for off again."""
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
+    write(bench_log(home))
+    fake = FakeReplay(lambda k, bm25, w: 1 if bm25 and w == 2.0 else 3)
+
+    def replay(*args):
+        if not fake.calls:
+            registry.enable(Path(home.main_path), bm25=True)
+        return fake(*args)
+    monkeypatch.setattr(tune, "_daemon_replay", lambda root: replay)
+    rc, out, err = run(capsys, "--apply")
+    assert (rc, err) == (0, "")
+    assert "applied: bm25 on -> on, weight 1.0 -> 2.0; previous values " \
+           "saved in the registry\n" in out
+    assert family(home)["search"]["tuned"]["previous"] == {
+        "bm25": True, "bm25_weight": 1.0}
+    rc, out, err = run(capsys, "--reset")
+    assert out.startswith("reset: bm25 on -> on, weight 2.0 -> 1.0; ")
+    assert family(home)["bm25"] is True
+
+
+def _worktree(home, name="zqcanarywt"):
+    wt = Path(home.main_path).parent / name
+    _git("worktree", "add", str(wt), "-b", name, cwd=home.main_path)
+    rid = registry.register_worktree(wt).repo_id
+    return registry.load()["repos"][home.family_id]["worktrees"][rid]["path"]
+
+
+def test_apply_and_reset_queue_a_reindex_in_every_worktree_both_ways(
+        home, capsys, monkeypatch):
+    """BM25 on: each worktree needs its corpus built. BM25 off: each one's
+    stored corpus has to go, or it would be reused stale later."""
+    wt = _worktree(home)
+    gone = _worktree(home, "zqcanarygone")
+    shutil.rmtree(gone)                   # registered, but no longer there
+    write(bench_log(home))
+    sent = []
+    monkeypatch.setattr(client, "request", lambda payload, timeout=30.0:
+                        sent.append(payload) or {"ok": True})
+    use(monkeypatch, FakeReplay(helps))
+    rc, out, err = run(capsys, "--apply")
+    assert (rc, err) == (0, "")
+    assert "\nreindex queued (worktrees: 2): the BM25 corpus is built from " \
+           "the index, nothing is embedded again\n" in out
+    assert sent == [{"cmd": "reindex", "repo": home.main_path},
+                    {"cmd": "reindex", "repo": wt}]
+    assert_content_free(home, out, err)
+    # a change of weight alone needs no index run
+    del sent[:]
+    use(monkeypatch, FakeReplay(
+        lambda k, bm25, w: 1 if bm25 and w == 2.0 else 3))
+    rc, out, err = run(capsys, "--apply")
+    assert "weight 1.0 -> 2.0" in out and "reindex" not in out
+    assert sent == []
+    # reset turns BM25 off again: both worktrees, the other sentence
+    rc, out, err = run(capsys, "--reset")
+    assert (rc, err) == (0, "")
+    assert out == (
+        "reset: bm25 on -> off, weight 2.0 -> 1.0; tuned settings removed "
+        "from the registry\n"
+        "reindex queued (worktrees: 2): the stored BM25 corpus is removed, "
+        "nothing is embedded again\n")
+    assert [p["repo"] for p in sent] == [home.main_path, wt]
+    assert_vocabulary(out)
+
+
+@pytest.mark.parametrize("failure", [
+    client.DaemonUnavailable("zqcanary"), RuntimeError("zqcanary"),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "zqcanary")])
+def test_nothing_after_the_registry_write_is_an_internal_error(
+        home, capsys, monkeypatch, failure):
+    """The reviewer's case: "applied" on stdout, then "internal error, no
+    result produced" and exit 1, with the registry changed."""
+    wt = _worktree(home)
+    write(bench_log(home))
+    use(monkeypatch, FakeReplay(helps))
+    sent = []
+
+    def request(payload, timeout=30.0):
+        sent.append(payload["repo"])
+        if len(sent) == 1:
+            return {"ok": False, "error": "zqcanary"}
+        raise failure
+    monkeypatch.setattr(client, "request", request)
+    rc, out, err = run(capsys, "--apply")
+    assert (rc, err) == (0, "")
+    assert out.endswith(
+        "applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved "
+        "in the registry\n"
+        "reindex not queued (worktrees: 2): it runs at the next session "
+        "start there, or run code-search reindex\n"
+        "To undo: code-search tune --reset\n")
+    assert family(home)["bm25"] is True and sent == [home.main_path, wt]
+    assert_content_free(home, out, err)
+    assert_vocabulary(out)
+    rc, out, err = run(capsys, "--reset")
+    assert (rc, err) == (0, "")
+    assert out.endswith("reindex not queued (worktrees: 2): it runs at the "
+                        "next session start there, or run code-search "
+                        "reindex\n")
+
+
+# ---- Ctrl-C -------------------------------------------------------------------
+def test_ctrl_c_before_the_write_changes_nothing_and_prints_no_traceback(
+        home, capsys, monkeypatch):
+    write(bench_log(home))
+
+    def replay(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(tune, "_daemon_replay", lambda root: replay)
+    before = tree()
+    for argv in ([], ["--apply"]):
+        assert run(capsys, *argv) == (
+            130, "", "code-search tune: interrupted. Nothing changed.\n")
+    assert tree() == before
+    assert cli.TUNE_INTERRUPTED == tune._T["interrupted"]
+    # while the module is still loading: the same sentence, from the CLI
+    monkeypatch.setattr(tune, "run", replay)
+    assert run(capsys) == (
+        130, "", "code-search tune: interrupted. Nothing changed.\n")
+    assert_vocabulary(cli.TUNE_INTERRUPTED)
+
+
+@pytest.mark.parametrize("argv, line", [
+    (["--apply"], "applied: bm25 off -> on, weight 1.0 -> 1.0; previous "
+                  "values saved in the registry\n"),
+    (["--reset"], "reset: bm25 on -> off, weight 2.0 -> 1.0; tuned settings "
+                  "removed from the registry\n")])
+def test_ctrl_c_after_the_write_says_what_was_written(home, capsys,
+                                                      monkeypatch, argv, line):
+    write(bench_log(home))
+    use(monkeypatch, FakeReplay(helps))
+    if argv == ["--reset"]:
+        registry.set_search_settings(Path(home.main_path), True, 2.0, {})
+
+    def request(payload, timeout=30.0):   # Ctrl-C during the reindex request
+        raise KeyboardInterrupt
+    monkeypatch.setattr(client, "request", request)
+    rc, out, err = run(capsys, *argv)
+    assert rc == 130
+    assert out.endswith(line) and out.count(line) == 1
+    assert err == ("code-search tune: interrupted. The change above was "
+                   "already written to the registry.\n")
+    assert ("search" in family(home)) is (argv == ["--apply"])
+    assert_vocabulary(out + err)
+
+
+def test_ctrl_c_cannot_land_inside_the_registry_write(home, monkeypatch):
+    """SIGINT is ignored for the milliseconds of the write, so an interrupt
+    is always clearly before it or after it."""
+    import signal
+    seen = []
+    state = {"line": None, "printed": False}
+    assert tune._write(state, lambda: seen.append(
+        signal.getsignal(signal.SIGINT)) or {"x": 1}, lambda r: "done") \
+        == {"x": 1}
+    assert seen == [signal.SIG_IGN] and state["line"] == "done"
+    assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN
+    # a write that fails, or writes nothing, leaves no sentence behind
+    state = {"line": None, "printed": False}
+    assert tune._write(state, lambda: None, lambda r: "done") is None
+    with pytest.raises(RuntimeError):
+        tune._write(state, lambda: (_ for _ in ()).throw(RuntimeError()),
+                    lambda r: "done")
+    assert state["line"] is None
+    assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN
 
 
 @pytest.mark.parametrize("bm25", ["zqcanary", 1, None, ["x"]])
@@ -824,7 +1393,7 @@ def test_tune_through_the_daemon_socket(home, capsys, monkeypatch):
         assert {r["cmd"] for r in d.requests} == {"ping", "replay"}
         # --apply asks the same daemon for the reindex
         rc, out, err = run(capsys, "--apply")
-        assert rc == 0 and "reindex queued: " in out
+        assert rc == 0 and "reindex queued (worktrees: 1): " in out
         assert d.requests[-1] == {"cmd": "reindex", "repo": home.main_path}
         assert_content_free(home, out, err)
     finally:
@@ -899,7 +1468,9 @@ def test_replay_has_one_deadline_for_the_whole_run(home, capsys,
     before = tree()
     rc, out, err = run(capsys, "--apply")
     assert (rc, out) == (1, "")
-    assert err == ("code-search tune: replay stopped, it did not finish "
+    # (the first query took 440 s: one progress line on stderr)
+    assert err == ("code-search tune: replayed 1 of 60 queries\n"
+                   "code-search tune: replay stopped, it did not finish "
                    "within 600 seconds. Nothing changed. Try a smaller "
                    "--days.\n")
     # six requests fit; the last one may only use the time that is left
@@ -986,8 +1557,12 @@ def test_apply_when_the_daemon_went_away_says_how_the_corpus_gets_built(
     write(bench_log(home))
     rc, out, err = run(capsys, "--apply")
     assert (rc, err) == (0, "")
-    assert "the BM25 corpus is built at the next index run (code-search " \
-           "reindex)\n" in out
+    assert out.endswith(
+        "applied: bm25 off -> on, weight 1.0 -> 1.0; previous values saved "
+        "in the registry\n"
+        "reindex not queued (worktrees: 1): it runs at the next session "
+        "start there, or run code-search reindex\n"
+        "To undo: code-search tune --reset\n")
     assert family(home)["bm25"] is True
     assert_vocabulary(out)
 
@@ -1013,7 +1588,7 @@ def test_hostile_replay_answers_stay_out_of_the_output(home, capsys,
 def test_canaries_are_in_the_log_but_never_in_the_output(home, capsys,
                                                          monkeypatch):
     use(monkeypatch, FakeReplay(helps))
-    monkeypatch.setattr(tune, "_queue_reindex", lambda root: None)
+    monkeypatch.setattr(tune, "_queue_reindex", lambda *a: None)
     write(bench_log(home))
     raw = paths.usage_log_path().read_text()
     for needle in ("zqcanaryquery", target(3), home.repo_id, home.family_id,
@@ -1042,7 +1617,7 @@ def test_corrupt_log_lines_do_not_reach_the_output(home, capsys,
             + b"\n")
     rc, out, err = run(capsys)
     assert (rc, err) == (0, "")
-    assert "60 queries from 12 sessions" in out
+    assert "60 queries from 20 sessions" in out
     assert_content_free(home, out, err)
 
 
@@ -1181,10 +1756,11 @@ def test_outside_a_repo_and_in_a_repo_that_is_not_enabled(home, capsys,
 
 def test_allowed_words_come_only_from_the_templates():
     assert "zqcanary" not in tune.ALLOWED_WORDS
-    for word in ("bm", "weight", "winner", "MRR", "hit", "abs", "reset"):
+    for word in ("bm", "weight", "winner", "MRR", "hit", "reset"):
         assert word in tune.ALLOWED_WORDS
     for word in ("path", "file", "repository_name", "id"):
         assert word not in tune.ALLOWED_WORDS
     assert (tune.MIN_QUERIES, tune.MIN_SESSIONS, tune.MIN_MRR_GAIN,
-            tune.BOOTSTRAP_N) == (50, 10, 0.03, 1000)
+            tune.BOOTSTRAP_N, tune.MAX_SESSION_SHARE, tune.ALPHA,
+            tune.MAX_ITEMS) == (50, 20, 0.03, 5000, 0.40, 0.025, 300)
     assert insights.ABS_MARK == "<abs>"

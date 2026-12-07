@@ -396,6 +396,14 @@ class RepoIndex:
             _atomic_write(bm25_corpus_path, json.dumps(bm25_corpus))
             bm25_msg = f" | BM25 corpus: {len(bm25_corpus):,} chunks"
         else:
+            # BM25 is off for this run, so a stored corpus would miss this
+            # run's changes and go stale. Remove it: a corpus on disk is
+            # always as fresh as the index (invalidate_caches below drops
+            # the copy in memory).
+            try:
+                (self.index_dir / "bm25_corpus.json").unlink()
+            except FileNotFoundError:
+                pass
             bm25_msg = " | BM25: disabled"
 
         print(

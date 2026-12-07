@@ -13,44 +13,65 @@ from __future__ import annotations
 
 import random
 import re
+import signal
+import statistics
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from engine import insights
+from engine import insights, registry
 
 MIN_QUERIES = 50
-MIN_SESSIONS = 10
+MIN_SESSIONS = 20
 MIN_MRR_GAIN = 0.03
-BOOTSTRAP_N = 1000
+MAX_SESSION_SHARE = 0.40      # of the items, from one session
+BOOTSTRAP_N = 5000
+ALPHA = 0.025                 # one-sided, shared by all challengers
+MAX_ITEMS = 300               # the newest items are replayed, no more
+MAX_QUERY_CHARS = 4096        # the daemon's `replay` refuses a longer query
 
 WEIGHTS = (0.5, 1.0, 2.0)
 N_RESULTS = 5
 WARM_DEADLINE_S = 300.0       # like `search`: wait this long for warm-up
 REQUEST_TIMEOUT_S = 120.0     # one replay request (the first may build BM25)
 REPLAY_DEADLINE_S = 600.0     # all replays of one run together
+PROGRESS_EVERY_S = 10.0
 MAX_DAYS = 3650
 BM25_UNAVAILABLE = "bm25_unavailable"
+SKIPPED = "skipped"           # the daemon refused this one query
 
 INTERNAL_ERROR = "code-search tune: internal error, no result produced"
 
 _T = {
     "head": "code-search tune: {n} queries from {s} sessions ({d} dropped: "
-            "target no longer exists; {x} excluded: query holds <abs>)",
+            "target no longer exists; {x} excluded: query not replayable as "
+            "stored, or target created by the edit)",
     "short": "code-search tune: not enough data: {n} of {min_n} queries, "
              "{s} of {min_s} sessions ({d} dropped: target no longer "
-             "exists; {x} excluded: query holds <abs>)",
-    "bias": "note: this benchmark is built from past results and favours "
-            "the current settings",
+             "exists; {x} excluded: query not replayable as stored, or "
+             "target created by the edit)",
+    "other": "  {m} searches left out: made under different settings",
+    "capped": "  {c} older queries left out: only the newest {cap} are "
+              "replayed",
+    "skipped": "  {k} queries skipped: the search daemon refused them",
+    "dominant": "not enough evidence: one session dominates",
+    "bias": "note: {h} queries are scored on a target that the current "
+            "settings returned, which favours the current settings; {e} on "
+            "a target edited after a search that did not return it, which "
+            "counts against the settings in use at that time",
     "today": "note: every setting was replayed against the index as it is "
              "today, not as it was when each search ran; files changed "
-             "since then can move every row",
+             "since then can move a row, and not every setting by the same "
+             "amount",
     "columns": ("setting", "MRR", "hit@5", "top1"),
     "off": "bm25 off",
     "on": "bm25 on, weight {w}",
     "current": " (current)",
-    "winner": "   <- winner ({gain} MRR, 95% CI {lo} to {hi})",
+    "winner": "   <- winner ({gain} MRR, interval {lo} to {hi}, adjusted "
+              "for {n} settings)",
+    "best_of": "note: the winner is the best of {n} settings compared with "
+               "the current one; the interval is widened to allow for that",
     "bm25_unavailable": "  bm25 on: not evaluated (bm25 replay unavailable: "
                         "the index is too large to replay without a stored "
                         "corpus)",
@@ -58,7 +79,9 @@ _T = {
     "fixed": "  chunk merging, chunk size: not tunable by replay in this "
              "release",
     "no_winner": "not enough evidence: no setting beats the current one by "
-                 "{gain} MRR with a 95% interval above 0 and no lower hit@5",
+                 "{gain} MRR with an adjusted interval above 0, no lower "
+                 "hit@5, and a gain that holds without the largest session",
+    "not_compared": "nothing compared: keyword replay was not available",
     "unchanged": "Nothing changed.",
     "adopt": "Nothing changed. To adopt: code-search tune --apply",
     "no_change": "no change: current settings stay",
@@ -67,10 +90,13 @@ _T = {
     "applied_again": "applied: bm25 {b0} -> {b1}, weight {w0} -> {w1}; the "
                      "values from before tuning stay saved in the registry",
     "undo": "To undo: code-search tune --reset",
-    "reindex": "reindex queued: the BM25 corpus is built from the index, "
-               "nothing is embedded again",
-    "reindex_later": "the BM25 corpus is built at the next index run "
-                     "(code-search reindex)",
+    "reindex_on": "reindex queued (worktrees: {n}): the BM25 corpus is "
+                  "built from the index, nothing is embedded again",
+    "reindex_off": "reindex queued (worktrees: {n}): the stored BM25 "
+                   "corpus is removed, nothing is embedded again",
+    "reindex_later": "reindex not queued (worktrees: {n}): it runs at the "
+                     "next session start there, or run code-search "
+                     "reindex",
     "reset": "reset: bm25 {b0} -> {b1}, weight {w0} -> {w1}; tuned settings "
              "removed from the registry",
     "reset_none": "code-search tune: nothing to reset, no tuned settings "
@@ -87,6 +113,10 @@ _T = {
                 "{s} seconds. Nothing changed. Try a smaller --days.",
     "bad_answer": "code-search tune: replay failed, the search daemon gave "
                   "no usable answer. Nothing changed.",
+    "progress": "code-search tune: replayed {i} of {n} queries",
+    "interrupted": "code-search tune: interrupted. Nothing changed.",
+    "interrupted_after": "code-search tune: interrupted. The change above "
+                         "was already written to the registry.",
     "days": "code-search tune: --days must be between 1 and {max}",
     "reset_unreadable": "reset: the saved values were unreadable; bm25 "
                         "stays {b0}, weight {w0} -> {w1}; tuned settings "
@@ -122,70 +152,127 @@ def _exists(root: Path, rel) -> bool:
     return (root / p).is_file()
 
 
-def build_benchmark(episodes, family_id, root):
-    """(items, dropped, excluded). An item is one logged search to replay:
-    {query, all_files, targets, episode, session_id}. `targets` is the first
-    edit's path when the search precedes it, else the paths credited to the
-    search. `dropped` counts searches whose targets are all gone from the
-    working tree at `root`, `excluded` those whose stored query holds the
-    `<abs>` mark (it is not the text that ran)."""
+def _setting(incumbent):
+    """(bm25, weight) in the one form settings are compared in."""
+    return (True, float(incumbent[1])) if incumbent[0] else (False, 1.0)
+
+
+def _logged_setting(settings):
+    """The setting a logged search really ran under, as (bm25, weight), or
+    None when the record does not say. BM25 counts as on only when it was
+    fused (`bm25_active`): asked for with no corpus is a semantic search."""
+    if settings.get("bm25_active") is True:
+        return (True, registry.valid_weight(settings.get("bm25_weight")))
+    if settings.get("bm25_active") is False \
+            or settings.get("use_bm25") is False:
+        return (False, 1.0)
+    return None
+
+
+def build_benchmark(episodes, family_id, root, incumbent):
+    """(items, counts). An item is one logged search to replay: {query,
+    all_files, targets, episode, session_id, cluster, t, from_results}.
+    `targets` is the first edit's path when the search precedes it, else the
+    paths credited to the search. `from_results` says the logged search
+    itself returned a target; such an item is kept only when the search ran
+    under `incumbent` = (bm25, bm25_weight), because its target favours the
+    setting that returned it. `cluster` is the session id, or a value of its
+    own for a search without one.
+
+    `counts`: `dropped` (every target is gone from the working tree at
+    `root`), `excluded` (the stored query cannot be replayed: it holds the
+    `<abs>` mark, is blank or is longer than the daemon accepts; or the
+    target is a file the first edit created, which no search could have
+    returned), `other` (left out: made under different settings), `capped`
+    (older than the newest MAX_ITEMS)."""
     root = Path(root)
+    current = _setting(incumbent)
     items, seen = [], set()
-    dropped = excluded = 0
+    counts = {"dropped": 0, "excluded": 0, "other": 0, "capped": 0}
     for n, ep in enumerate(episodes):
         if ep["family_id"] != family_id:
             continue
         edit = ep["first_edit"]
         for s in ep["scored"]:
             rec = s["rec"]
-            if rec["status"] != "ok" or not rec["query"].strip():
+            if rec["status"] != "ok":
                 continue
+            created = False
             if edit is not None and rec["_t"] < edit["_t"]:
                 targets = {edit["path"]}
+                created = edit["created"] is True
             else:
                 targets = {path for _e, path, _edit in s["credits"]}
             targets = frozenset(p for p in targets if p)
             if not targets:
                 continue
             if not any(_exists(root, p) for p in targets):
-                dropped += 1
+                counts["dropped"] += 1
                 continue
-            if insights.ABS_MARK in rec["query"]:
-                excluded += 1
+            query = rec["query"]
+            if insights.ABS_MARK in query or not query.strip() \
+                    or len(query) > MAX_QUERY_CHARS or created:
+                counts["excluded"] += 1
+                continue
+            from_results = any(p in s["returned"] for p in targets)
+            if from_results and _logged_setting(rec["settings"]) != current:
+                counts["other"] += 1
                 continue
             all_files = rec["settings"].get("all_files") is True
-            key = (insights._norm(rec["query"]), all_files, targets)
+            key = (insights._norm(query), all_files, targets)
             if key in seen:
                 continue
             seen.add(key)
-            items.append({"query": rec["query"], "all_files": all_files,
+            sid = ep["session_id"]
+            items.append({"query": query, "all_files": all_files,
                           "targets": targets, "episode": n,
-                          "session_id": ep["session_id"]})
-    return items, dropped, excluded
+                          "session_id": sid, "t": rec["_t"],
+                          "cluster": sid if sid is not None
+                          else (len(items),),
+                          "from_results": from_results})
+    items.sort(key=lambda it: it["t"])
+    counts["capped"] = max(0, len(items) - MAX_ITEMS)
+    return items[counts["capped"]:], counts
+
+
+def _clusters(items):
+    """Item indexes by cluster (session), in first-seen order."""
+    groups = {}
+    for i, it in enumerate(items):
+        groups.setdefault(it["cluster"], []).append(i)
+    return list(groups.values())
+
+
+def n_sessions(items) -> int:
+    return len({it["session_id"] for it in items
+                if it["session_id"] is not None})
+
+
+def evidence_gap(items):
+    """Why `items` cannot carry a proposal (spec 5.4, rule 1): "short" for
+    too few queries or sessions, "dominant" when one session supplies more
+    than MAX_SESSION_SHARE of them, else None."""
+    if len(items) < MIN_QUERIES or n_sessions(items) < MIN_SESSIONS:
+        return "short"
+    if max(len(g) for g in _clusters(items)) \
+            > MAX_SESSION_SHARE * len(items):
+        return "dominant"
+    return None
 
 
 # ---- replay and scoring (spec 5.3) -------------------------------------------
-def score(config, items, replay):
-    """Reciprocal rank per item for `config` = (bm25, bm25_weight), using
-    `replay(query, all_files, use_bm25, bm25_weight)`, which returns the
-    candidate list, BM25_UNAVAILABLE, or None. Returns the list of rr values,
-    or BM25_UNAVAILABLE, or None when a replay failed."""
-    bm25, weight = config
-    rrs = []
-    for it in items:
-        cands = replay(it["query"], it["all_files"], bm25, weight)
-        if not isinstance(cands, list):
-            return BM25_UNAVAILABLE if cands == BM25_UNAVAILABLE else None
-        rr = 0.0
-        for c in cands:
-            if not isinstance(c, dict) or c.get("returned") is not True:
-                continue
-            rank = c.get("rank")
-            if isinstance(rank, int) and not isinstance(rank, bool) \
-                    and rank > 0 and c.get("path") in it["targets"]:
-                rr = max(rr, 1.0 / rank)
-        rrs.append(rr)
-    return rrs
+def score(item, cands) -> float:
+    """Reciprocal rank of the first returned candidate whose path is one of
+    the item's targets, else 0."""
+    rr = 0.0
+    for c in cands:
+        if not isinstance(c, dict) or c.get("returned") is not True:
+            continue
+        rank = c.get("rank")
+        if isinstance(rank, int) and not isinstance(rank, bool) \
+                and rank > 0 and c.get("path") in item["targets"]:
+            rr = max(rr, 1.0 / rank)
+    return rr
 
 
 def _row(config, rrs):
@@ -196,29 +283,64 @@ def _row(config, rrs):
             "current": False, "gain": None, "ci": None, "passes": False}
 
 
-def bootstrap_ci(items, a, b):
-    """95% interval (low, high) of mean(b) - mean(a), resampling episodes
-    with replacement: each drawn episode brings all its items. `a` and `b`
-    are rr lists in item order."""
-    groups = {}
-    for it, x, y in zip(items, a, b):
-        groups.setdefault(it["episode"], []).append(y - x)
-    groups = list(groups.values())
+def _widening(k, alpha) -> float:
+    """How much wider than its percentiles a bootstrap interval over `k`
+    clusters has to be to hold its level: a resample of k clusters spreads
+    sqrt((k - 1) / k) too little, and the tail of a mean of k values
+    follows Student's t with k - 1 degrees of freedom, not the normal
+    curve (quantile by the Cornish-Fisher series). 1.12 for 20 sessions at
+    the level of three challengers, 1.02 for 100."""
+    if k < 2:
+        return 1.0
+    z = statistics.NormalDist().inv_cdf(1 - alpha)
+    v = k - 1
+    t = (z + (z ** 3 + z) / (4 * v)
+         + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * v ** 2)
+         + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z)
+         / (384 * v ** 3))
+    return (k / v) ** 0.5 * t / z
+
+
+def bootstrap_ci(items, a, b, alpha=ALPHA):
+    """Interval (low, high) of mean(b) - mean(a) at the one-sided level
+    `alpha` on each side, resampling sessions with replacement: each drawn
+    session brings all its items. The `alpha` and `1 - alpha` percentiles
+    of the resampled difference are moved away from the observed one by
+    `_widening`, because with few sessions the plain percentiles are too
+    narrow. `a` and `b` are rr lists in item order. Seeded, so the same
+    input gives the same interval."""
+    sums, sizes = [], []
+    for group in _clusters(items):
+        sums.append(sum(b[i] - a[i] for i in group))
+        sizes.append(len(group))
+    k = len(sums)
     rng = random.Random(0)
     diffs = []
     for _ in range(BOOTSTRAP_N):
-        total, n = 0.0, 0
-        for _g in groups:
-            g = rng.choice(groups)
-            total += sum(g)
-            n += len(g)
-        diffs.append(total / n)
+        draw = rng.choices(range(k), k=k)
+        diffs.append(sum(map(sums.__getitem__, draw))
+                     / sum(map(sizes.__getitem__, draw)))
     diffs.sort()
-    return diffs[int(BOOTSTRAP_N * 0.025)], diffs[int(BOOTSTRAP_N * 0.975) - 1]
+    cut = int(BOOTSTRAP_N * alpha)
+    gain = sum(sums) / sum(sizes)
+    wider = _widening(k, alpha)
+    return (gain - wider * (gain - diffs[cut]),
+            gain + wider * (diffs[BOOTSTRAP_N - 1 - cut] - gain))
+
+
+def _gain_without_largest(items, a, b) -> float:
+    """mean(b) - mean(a) over the items left when the session with the most
+    items is removed (the first such session on a tie)."""
+    groups = _clusters(items)
+    largest = max(groups, key=len)
+    rest = [i for g in groups if g is not largest for i in g]
+    if not rest:
+        return 0.0
+    return sum(b[i] - a[i] for i in rest) / len(rest)
 
 
 def choose(results):
-    """The winning row, or None: among the challengers that pass the three
+    """The winning row, or None: among the challengers that pass the
     conditions of spec 5.4, the largest MRR gain. Ties go to BM25 off, then
     to weight 1.0."""
     passing = [r for r in results if r["passes"]]
@@ -228,24 +350,52 @@ def choose(results):
                                        r["weight"] != 1.0, r["weight"]))
 
 
-def evaluate(items, incumbent, replay):
-    """Replay every configuration, the current one included. Returns
-    {rows, winner, bm25_unavailable}, or None when replay failed.
-    `incumbent` is the family's (bm25, bm25_weight)."""
-    current = (True, float(incumbent[1])) if incumbent[0] else (False, 1.0)
+def evaluate(items, incumbent, replay, progress=None):
+    """Replay every configuration, the current one included, one item at a
+    time: all settings of one query are asked for back to back, so they see
+    the same index state. `replay(query, all_files, use_bm25, bm25_weight)`
+    returns the candidate list, BM25_UNAVAILABLE, SKIPPED (this query was
+    refused: the item is left out for every setting), or None.
+
+    Returns {rows, winner, bm25_unavailable, items, skipped, challengers},
+    or None when replay failed. `items` are the ones scored, `challengers`
+    the number of settings compared with the current one. `incumbent` is
+    the family's (bm25, bm25_weight)."""
+    current = _setting(incumbent)
     configs = [(False, 1.0)] + [(True, w) for w in WEIGHTS]
     if current not in configs:
         configs.append(current)
-    rows = []
-    unavailable = False
-    for config in configs:
-        rrs = score(config, items, replay)
-        if rrs == BM25_UNAVAILABLE and config[0]:
-            unavailable = True
-            break
-        if not isinstance(rrs, list):
-            return None
-        rows.append(_row(config, rrs))
+    rrs = {config: [] for config in configs}
+    kept, skipped, unavailable = [], 0, False
+    for done, it in enumerate(items, 1):
+        mine = {}
+        for config in configs:
+            if unavailable and config[0]:
+                continue
+            cands = replay(it["query"], it["all_files"], *config)
+            if cands == BM25_UNAVAILABLE and config[0]:
+                unavailable = True
+                continue
+            if cands == SKIPPED:
+                mine = None
+                break
+            if not isinstance(cands, list):
+                return None
+            mine[config] = score(it, cands)
+        if mine is None:
+            skipped += 1
+        else:
+            kept.append(it)
+            for config, rr in mine.items():
+                rrs[config].append(rr)
+        if progress is not None:
+            progress(done, len(items))
+    out = {"rows": [], "winner": None, "bm25_unavailable": unavailable,
+           "items": kept, "skipped": skipped, "challengers": 0}
+    if not kept:
+        return out
+    rows = out["rows"] = [_row(config, rrs[config]) for config in configs
+                          if not (unavailable and config[0])]
     cur = next((r for r in rows
                 if (r["bm25"], r["weight"]) == current), None)
     if cur is not None:
@@ -253,15 +403,22 @@ def evaluate(items, incumbent, replay):
     if unavailable or cur is None:
         # BM25 could not be replayed: nothing can be compared, so the
         # incumbent stays
-        return {"rows": rows, "winner": None, "bm25_unavailable": True}
-    for r in rows:
-        if r is cur:
-            continue
+        out["bm25_unavailable"] = True
+        return out
+    challengers = [r for r in rows if r is not cur]
+    out["challengers"] = len(challengers)
+    # the best of several challengers is picked, so each is tested at the
+    # shared level divided by their number (Bonferroni)
+    alpha = ALPHA / len(challengers)
+    for r in challengers:
         r["gain"] = r["mrr"] - cur["mrr"]
-        r["ci"] = bootstrap_ci(items, cur["rrs"], r["rrs"])
-        r["passes"] = (r["gain"] >= MIN_MRR_GAIN - 1e-9 and r["ci"][0] > 0
-                       and r["hit"] >= cur["hit"])
-    return {"rows": rows, "winner": choose(rows), "bm25_unavailable": False}
+        if r["gain"] < MIN_MRR_GAIN - 1e-9 or r["hit"] < cur["hit"] \
+                or _gain_without_largest(kept, cur["rrs"], r["rrs"]) <= 0:
+            continue
+        r["ci"] = bootstrap_ci(kept, cur["rrs"], r["rrs"], alpha)
+        r["passes"] = r["ci"][0] > 0
+    out["winner"] = choose(rows)
+    return out
 
 
 # ---- output (spec 5.5) -------------------------------------------------------
@@ -274,16 +431,37 @@ def _state(bm25) -> str:
     return _T["state"][0 if bm25 else 1]
 
 
+def _bench(items, counts, skipped=0) -> dict:
+    hits = sum(1 for it in items if it["from_results"])
+    return dict(counts, queries=len(items), sessions=n_sessions(items),
+                skipped=skipped, from_results=hits, edited=len(items) - hits)
+
+
 def _counts(key, bench):
-    return _T[key].format(n=bench["queries"], s=bench["sessions"],
-                          d=bench["dropped"], x=bench["excluded"],
-                          min_n=MIN_QUERIES, min_s=MIN_SESSIONS)
+    """The counts block: the head (or not-enough-data) line, then what was
+    left out."""
+    lines = [_T[key].format(n=bench["queries"], s=bench["sessions"],
+                            d=bench["dropped"], x=bench["excluded"],
+                            min_n=MIN_QUERIES, min_s=MIN_SESSIONS),
+             _T["other"].format(m=bench["other"]),
+             _T["capped"].format(c=bench["capped"], cap=MAX_ITEMS)]
+    if bench["skipped"]:
+        lines.append(_T["skipped"].format(k=bench["skipped"]))
+    return "\n".join(lines)
+
+
+def render_gap(gap, bench) -> str:
+    """What is printed when the data cannot carry a proposal."""
+    if gap == "short":
+        return _counts("short", bench)
+    return _counts("head", bench) + "\n" + _T["dominant"]
 
 
 def render(bench, result) -> str:
     """The proposal: counts, the two notes, one row per setting."""
-    lines = [_counts("head", bench), _T["bias"], _T["today"], "",
-             "  %-31s%-7s%-8s%s" % _T["columns"]]
+    lines = [_counts("head", bench),
+             _T["bias"].format(h=bench["from_results"], e=bench["edited"]),
+             _T["today"], "", "  %-31s%-7s%-8s%s" % _T["columns"]]
     for r in result["rows"]:
         name = _T["on"].format(w=_w(r["weight"])) if r["bm25"] else _T["off"]
         if r["current"]:
@@ -293,22 +471,29 @@ def render(bench, result) -> str:
         if r is result["winner"]:
             line += _T["winner"].format(gain="%+.2f" % r["gain"],
                                         lo="%+.2f" % r["ci"][0],
-                                        hi="%+.2f" % r["ci"][1])
+                                        hi="%+.2f" % r["ci"][1],
+                                        n=result["challengers"])
         lines.append(line)
     if result["bm25_unavailable"]:
         lines.append(_T["bm25_unavailable"])
     lines += [_T["count"], _T["fixed"], ""]
-    if result["winner"] is None:
+    if result["bm25_unavailable"]:
+        lines.append(_T["not_compared"])
+    elif result["winner"] is None:
         lines.append(_T["no_winner"].format(gain="%+.2f" % MIN_MRR_GAIN))
+    else:
+        lines.append(_T["best_of"].format(n=result["challengers"]))
     return "\n".join(lines)
 
 
 # ---- the command -------------------------------------------------------------
 class DaemonReplay:
-    """The replay callable for `score`, backed by the running daemon. One
+    """The replay callable for `evaluate`, backed by the running daemon. One
     deadline covers the whole run, and the first request that fails ends it:
     every later call answers None at once. `failure` then says why, as a
-    key of the fixed messages: not_ready, timeout, deadline, bad_answer."""
+    key of the fixed messages: not_ready, timeout, deadline, bad_answer.
+    A request the daemon refuses as `bad request` is no failure: that one
+    query is SKIPPED."""
 
     def __init__(self, root):
         self.root = str(root)
@@ -346,6 +531,8 @@ class DaemonReplay:
                 self.failure = "bad_answer"
             elif resp.get("status") == BM25_UNAVAILABLE:
                 return BM25_UNAVAILABLE
+            elif resp.get("error") == "bad request":
+                return SKIPPED
             else:
                 self.failure = "not_ready"
         return None
@@ -363,88 +550,130 @@ def _daemon_replay(root):
     return DaemonReplay(root)
 
 
-def _queue_reindex(root) -> None:
-    """BM25 was turned on: have the corpus file built, when a daemon runs."""
-    from engine import client
+def _progress():
+    """A callback for `evaluate` that prints a count on stderr, at most
+    once every PROGRESS_EVERY_S seconds."""
+    last = [time.time()]
+
+    def tick(done, total):
+        now = time.time()
+        if done < total and now - last[0] >= PROGRESS_EVERY_S:
+            last[0] = now
+            print(_T["progress"].format(i=done, n=total), file=sys.stderr,
+                  flush=True)
+    return tick
+
+
+def _queue_reindex(family_id, bm25) -> None:
+    """The BM25 flag changed: ask the daemon for an index run in every
+    registered worktree of the family, so each one's corpus file is built
+    (flag on) or removed (flag off). The registry is already written, so
+    nothing here may fail the command: what could not be queued is said."""
+    queued = failed = 0
     try:
-        resp = client.request({"cmd": "reindex", "repo": str(root)},
-                              timeout=10.0)
-        ok = isinstance(resp, dict) and resp.get("ok") is True
-    except client.DaemonUnavailable:
-        ok = False
-    print(_T["reindex"] if ok else _T["reindex_later"])
+        from engine import client
+        todo = registry.worktree_paths(family_id)
+    except Exception:
+        todo, failed = [], 1
+    for n, path in enumerate(todo):
+        try:
+            resp = client.request({"cmd": "reindex", "repo": path},
+                                  timeout=10.0)
+        except Exception:         # no usable daemon: the rest fail too
+            failed += len(todo) - n
+            break
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            queued += 1
+        else:
+            failed += 1
+    if queued:
+        print(_T["reindex_on" if bm25 else "reindex_off"].format(n=queued))
+    if failed:
+        print(_T["reindex_later"].format(n=failed))
 
 
-def _family(family_id) -> dict:
-    from engine import registry
-    fam = registry.load().get("repos", {}).get(family_id)
-    return fam if isinstance(fam, dict) else {}
+def _write(state, fn, line):
+    """Run the registry write `fn` with Ctrl-C ignored (it takes
+    milliseconds), so an interrupt is always clearly before or after it.
+    `line(result)` is the sentence that says what was written."""
+    try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:            # not the main thread: nothing to hold back
+        old = None
+    try:
+        result = fn()
+        if result is not None:
+            state["line"] = line(result)
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGINT, old)
+    return result
 
 
-def _weight_ok(w) -> bool:
-    return isinstance(w, (int, float)) and not isinstance(w, bool) \
-        and 0 < w < float("inf")
+def _say(state) -> None:
+    print(state["line"])
+    state["printed"] = True
 
 
-def _previous(fam):
-    """The values saved by an earlier --apply (the state before tuning) as
-    {bm25, bm25_weight}, or None when there are none or they are damaged:
-    a value of the wrong type is never put back into use."""
-    search = fam.get("search")
-    tuned = search.get("tuned") if isinstance(search, dict) else None
-    prev = tuned.get("previous") if isinstance(tuned, dict) else None
-    if isinstance(prev, dict) and isinstance(prev.get("bm25"), bool) \
-            and _weight_ok(prev.get("bm25_weight")):
-        return {"bm25": prev["bm25"],
-                "bm25_weight": float(prev["bm25_weight"])}
-    return None
-
-
-def _apply(root, r, bench, result) -> None:
-    from engine import registry
+def _apply(root, r, bench, result, state) -> None:
     win = result["winner"]
     cur = next(row for row in result["rows"] if row["current"])
-    earlier = _previous(_family(r.family_id))
     tuned = {
         "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "queries": bench["queries"],
         "mrr_before": round(cur["mrr"], 4),
         "mrr_after": round(win["mrr"], 4),
-        # an apply on top of an apply keeps the values from before tuning,
-        # so --reset always leads back to them
-        "previous": earlier or {"bm25": r.bm25,
-                                "bm25_weight": r.bm25_weight},
+        # `previous` is added by the registry, under its lock
     }
-    registry.set_search_settings(root, win["bm25"], win["weight"], tuned)
-    print(_T["applied_again" if earlier else "applied"].format(
-        b0=_state(r.bm25), b1=_state(win["bm25"]),
-        w0=_w(r.bm25_weight), w1=_w(win["weight"])))
-    if win["bm25"] and not r.bm25:
-        _queue_reindex(root)
+    before = _write(
+        state,
+        lambda: registry.set_search_settings(root, win["bm25"],
+                                             win["weight"], tuned),
+        lambda b: _T["applied_again" if b["kept"] else "applied"].format(
+            b0=_state(b["bm25"]), b1=_state(win["bm25"]),
+            w0=_w(b["bm25_weight"]), w1=_w(win["weight"])))
+    _say(state)
+    if win["bm25"] != before["bm25"]:
+        _queue_reindex(r.family_id, win["bm25"])
     print(_T["undo"])
 
 
-def _reset(root, r) -> int:
-    from engine import registry
-    fam = _family(r.family_id)
-    if "search" not in fam:
+def _reset(root, r, state) -> int:
+    w1 = _w(1.0)
+    before = _write(
+        state, lambda: registry.reset_search_settings(root),
+        lambda b: _T["reset" if b["readable"] else "reset_unreadable"].format(
+            b0=_state(b["bm25"]), b1=_state(b["restored"]),
+            w0=_w(b["bm25_weight"]), w1=w1))
+    if before is None:
         print(_T["reset_none"])
         return 0
-    prev = _previous(fam)
-    bm25 = prev["bm25"] if prev else r.bm25
-    registry.set_search_settings(root, bm25, 1.0, None)
-    print(_T["reset" if prev else "reset_unreadable"].format(
-        b0=_state(r.bm25), b1=_state(bm25),
-        w0=_w(r.bm25_weight), w1=_w(1.0)))
-    if bm25 and not r.bm25:
-        _queue_reindex(root)
+    _say(state)
+    if before["restored"] != before["bm25"]:
+        _queue_reindex(r.family_id, before["restored"])
     return 0
 
 
 def run(args) -> int:
     """Body of `code-search tune`. The caller wraps it: any exception
-    becomes one fixed sentence, because a traceback could quote the log."""
-    from engine import registry, repoident, usagelog
+    becomes one fixed sentence, because a traceback could quote the log.
+    Ctrl-C ends it with a fixed sentence and exit status 130; the sentence
+    says whether the registry had been written."""
+    state = {"line": None, "printed": False}
+    try:
+        return _run(args, state)
+    except KeyboardInterrupt:
+        if state["line"] is None:
+            print(_T["interrupted"], file=sys.stderr)
+        else:
+            if not state["printed"]:
+                print(state["line"])
+            print(_T["interrupted_after"], file=sys.stderr)
+        return 130
+
+
+def _run(args, state) -> int:
+    from engine import repoident, usagelog
     if not 1 <= args.days <= MAX_DAYS:
         print(_T["days"].format(max=MAX_DAYS), file=sys.stderr)
         return 2
@@ -456,35 +685,39 @@ def run(args) -> int:
     if not r.family_enabled:
         print(_T["not_enabled"], file=sys.stderr)
         return 1
-    # the registry is a file anyone can edit: only a real boolean counts
-    r.bm25 = r.bm25 is True
     if args.reset:
-        return _reset(root, r)
+        return _reset(root, r, state)
+    incumbent = (r.bm25, r.bm25_weight)
     events, _skipped = usagelog.read_events(args.days)
     tasks = insights.join_searches(insights.build_tasks(events), events)
     episodes = insights.build_episodes(tasks)
-    items, dropped, excluded = build_benchmark(episodes, r.family_id, root)
-    bench = {"queries": len(items),
-             "sessions": len({it["session_id"] for it in items}),
-             "dropped": dropped, "excluded": excluded}
-    if bench["queries"] < MIN_QUERIES or bench["sessions"] < MIN_SESSIONS:
-        print(_counts("short", bench))
+    items, counts = build_benchmark(episodes, r.family_id, root, incumbent)
+    gap = evidence_gap(items)
+    if gap is not None:
+        print(render_gap(gap, _bench(items, counts)))
         print(_T["unchanged"])
         return 0
     replay = _daemon_replay(root)
     if replay is None:
         print(_T["no_daemon"], file=sys.stderr)
         return 1
-    result = evaluate(items, (r.bm25, r.bm25_weight), replay)
+    result = evaluate(items, incumbent, replay, _progress())
     if result is None:
         why = getattr(replay, "failure", None) or "bad_answer"
         print(_T[why].format(s=int(REPLAY_DEADLINE_S)), file=sys.stderr)
         return 1
+    # the rule is checked again on what was really scored
+    bench = _bench(result["items"], counts, result["skipped"])
+    gap = evidence_gap(result["items"])
+    if gap is not None:
+        print(render_gap(gap, bench))
+        print(_T["unchanged"])
+        return 0
     print(render(bench, result))
     if result["winner"] is None:
         print(_T["no_change"] if args.apply else _T["unchanged"])
     elif args.apply:
-        _apply(root, r, bench, result)
+        _apply(root, r, bench, result, state)
     else:
         print(_T["adopt"])
     return 0

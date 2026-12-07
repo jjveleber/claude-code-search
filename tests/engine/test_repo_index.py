@@ -352,6 +352,60 @@ def test_search_trace_with_bm25_is_not_truncated(tmp_path):
         1.0 / (60 + top["sem_rank"]) + 1.0 / (60 + top["bm25_rank"]))
 
 
+def test_no_stale_corpus_after_a_period_with_bm25_off(tmp_path):
+    """The reviewer's scenario: a symbol moves between files while BM25 is
+    off (after `tune --apply` or `--reset`). An index run without BM25
+    removes the stored corpus, so nothing can fuse the old text later: not
+    a `--bm25` search, not the replay of "bm25 on", and not the search
+    after BM25 is turned on again."""
+    repo = make_repo(tmp_path)
+    for i in range(30):
+        (repo / f"mod{i}.py").write_text(
+            f"def handler_{i}(request):\n    return dispatch_{i}(request)\n")
+    (repo / "widget.py").write_text(
+        "def zebra_crossing_signal():\n    return 'walk'\n")
+    (repo / "other.py").write_text("def unrelated_thing():\n    return 1\n")
+    _git("add", ".", cwd=repo)
+    idx = tmp_path / "idx"
+    corpus = idx / "bm25_corpus.json"
+    ri = RepoIndex(repo, idx)
+
+    def bm25_ranks(**kw):
+        trace = {}
+        ri.search("zebra_crossing_signal", n_results=5, use_bm25=True,
+                  trace=trace, **kw)
+        ranks = {c["path"]: c["bm25_rank"] for c in trace["candidates"]}
+        return trace["bm25_active"], ranks.get("widget.py"), \
+            ranks.get("other.py")
+    ri.index(use_bm25=True)
+    active, widget, other = bm25_ranks()
+    assert active and widget == 1 and other != 1
+    # BM25 goes off; the symbol moves; the file change is indexed
+    (repo / "widget.py").write_text("def nothing_here():\n    return 0\n")
+    (repo / "other.py").write_text(
+        "def zebra_crossing_signal():\n    return 'moved here'\n")
+    ri.index(use_bm25=False)
+    assert not corpus.exists(), "a corpus left here goes stale"
+    assert ri._bm25 is None and not ri._bm25_loaded
+    # `search --bm25` now behaves as in a repo that never had BM25
+    assert bm25_ranks()[0] is False
+    # the replay of "bm25 on" reads the index, not an old file
+    active, widget, other = bm25_ranks(replay_bm25=True)
+    assert active and other == 1 and widget != 1
+    assert not corpus.exists()
+    # BM25 on again: the corpus is built from the index as it is now
+    ri.index(use_bm25=True)
+    stored = json.loads(corpus.read_text())
+    assert "zebra_crossing_signal" in stored["other.py::0"]
+    assert "zebra_crossing_signal" not in stored["widget.py::0"]
+    active, widget, other = bm25_ranks()
+    assert active and other == 1 and widget != 1
+    # a run without BM25 in an index that never had a corpus: no error
+    ri.index(use_bm25=False)
+    ri.index(use_bm25=False)
+    ri.close()
+
+
 # ---- replay-only BM25 (insights and eval; spec 4.7) --------------------------
 def test_replay_bm25_is_built_in_memory_and_never_used_by_a_real_search(
         indexed, monkeypatch):

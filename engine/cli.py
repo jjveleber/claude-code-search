@@ -538,12 +538,21 @@ def cmd_insights(args) -> int:
         # imported here: no other subcommand pays for it or depends on it
         from engine import insights
         return insights.run(args)
+    except KeyboardInterrupt:
+        # read-only command: no traceback (it would show the install path)
+        print(INSIGHTS_INTERRUPTED, file=sys.stderr)
+        return 130
     except Exception:
         print(INSIGHTS_ERROR, file=sys.stderr)
         return 1
 
 
 TUNE_INTERNAL_ERROR = "code-search tune: internal error, no result produced"
+# The same sentence as tune's own: `tune.run` handles an interrupt itself
+# once it runs (it knows whether the registry was written), so one that
+# arrives here came before anything was changed.
+TUNE_INTERRUPTED = "code-search tune: interrupted. Nothing changed."
+INSIGHTS_INTERRUPTED = "code-search insights: interrupted."
 
 
 def cmd_tune(args) -> int:
@@ -554,6 +563,9 @@ def cmd_tune(args) -> int:
         # end in the same fixed sentence, and other commands never load it
         from engine import tune
         return tune.run(args)
+    except KeyboardInterrupt:
+        print(TUNE_INTERRUPTED, file=sys.stderr)
+        return 130
     except Exception:
         print(TUNE_INTERNAL_ERROR, file=sys.stderr)
         return 1

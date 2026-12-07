@@ -168,7 +168,11 @@ class Daemon:
             if seed_from is not None and seed_from.exists() and not my_idx.exists():
                 clone_index(seed_from, my_idx)
             self._await_model()   # raises if the model failed to load
-            ri.index(use_bm25=bm25)
+            # r.bm25 as resolved here, not the value passed at queue time:
+            # a queued job absorbs later submits for the same repo, and the
+            # run that follows `tune --apply` or `--reset` must build or
+            # remove the corpus as the registry says now
+            ri.index(use_bm25=r.bm25)
             ri.invalidate_caches()
         self.queue.submit(rid, job)
 
@@ -396,6 +400,11 @@ class Daemon:
                 and type(req.get("all_files", False)) is bool
                 and type(req.get("use_bm25", False)) is bool):
             return {"ok": False, "error": "bad request"}
+        # a weight that is not usable is refused, never replaced: the caller
+        # would report the answer under the weight it asked for
+        weight = registry.valid_weight(req.get("bm25_weight", 1.0))
+        if weight is None:
+            return {"ok": False, "error": "bad request"}
         root = Path(repo)
         r = registry.resolve(root)
         if not (r.family_enabled and r.registered):
@@ -417,15 +426,11 @@ class Daemon:
             return {"ok": False,
                     "status": "index_error" if err is not None else "warming"}
         trace = {}
-        weight = req.get("bm25_weight", 1.0)
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
-                or not 0 < weight < float("inf"):
-            weight = 1.0
         try:
             ri.search(query, n_results=n_results,
                       all_files=req.get("all_files", False),
                       use_bm25=req.get("use_bm25", False), trace=trace,
-                      replay_bm25=True, bm25_weight=float(weight))
+                      replay_bm25=True, bm25_weight=weight)
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
         except ReplayBM25Unavailable:

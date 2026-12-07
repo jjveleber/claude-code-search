@@ -2,7 +2,7 @@ import subprocess
 import threading
 from pathlib import Path
 import pytest
-from engine import registry, repoident
+from engine import paths, registry, repoident
 from tests.engine.test_repoident import make_repo, _git
 
 
@@ -182,7 +182,11 @@ def test_set_search_settings_needs_an_enabled_family(tmp_path):
 
 @pytest.mark.parametrize("search", [
     None, "zq", [], {}, {"bm25_weight": "2.0"}, {"bm25_weight": None},
-    {"bm25_weight": 0}, {"bm25_weight": -1.5}, {"bm25_weight": True}])
+    {"bm25_weight": 0}, {"bm25_weight": -1.5}, {"bm25_weight": True},
+    {"bm25_weight": float("nan")}, {"bm25_weight": float("inf")},
+    {"bm25_weight": 1e308}, {"bm25_weight": 100.5}, {"bm25_weight": 101},
+    {"bm25_weight": 10 ** 400}, {"bm25_weight": -10 ** 400},
+    {"bm25_weight": [2.0]}])
 def test_resolve_ignores_an_unusable_weight(tmp_path, search):
     repo = make_repo(tmp_path)
     r = registry.enable(repo)
@@ -190,3 +194,87 @@ def test_resolve_ignores_an_unusable_weight(tmp_path, search):
     reg["repos"][r.family_id]["search"] = search
     registry.save(reg)
     assert registry.resolve(repo).bm25_weight == 1.0
+
+
+def test_valid_weight_is_a_real_number_above_0_up_to_100():
+    for w, want in ((2, 2.0), (0.5, 0.5), (100, 100.0), (1e-9, 1e-9)):
+        got = registry.valid_weight(w)
+        assert got == want and isinstance(got, float)
+    for w in (0, -1, 100.0001, 10 ** 400, float("nan"), float("inf"),
+              float("-inf"), True, False, None, "1.0", [1.0], {}):
+        assert registry.valid_weight(w) is None, w
+
+
+@pytest.mark.parametrize("bm25", ["yes", 1, None, ["x"], {"a": 1}, 0, "zq"])
+def test_resolve_takes_only_a_real_true_for_bm25(tmp_path, bm25):
+    """The indexer, search and tune all read `Resolved.bm25`: a truthy
+    value that is not `true` must not build a corpus that no search uses."""
+    repo = make_repo(tmp_path)
+    r = registry.enable(repo)
+    reg = registry.load()
+    reg["repos"][r.family_id]["bm25"] = bm25
+    registry.save(reg)
+    assert registry.resolve(repo).bm25 is False
+
+
+def test_previous_is_read_from_the_entry_under_the_lock(tmp_path):
+    repo = make_repo(tmp_path)
+    r = registry.enable(repo, bm25=True)
+    # the caller's own idea of `previous` is not used
+    stale = {"at": "t", "previous": {"bm25": False, "bm25_weight": 7.0}}
+    assert registry.set_search_settings(repo, False, 1.0, stale) == {
+        "bm25": True, "bm25_weight": 1.0, "kept": False}
+    fam = registry.load()["repos"][r.family_id]
+    assert fam["search"]["tuned"] == {
+        "at": "t", "previous": {"bm25": True, "bm25_weight": 1.0}}
+    assert stale["previous"]["bm25_weight"] == 7.0      # not modified
+    # a second write keeps the first `previous`
+    assert registry.set_search_settings(repo, True, 2.0, {"at": "u"}) == {
+        "bm25": False, "bm25_weight": 1.0, "kept": True}
+    fam = registry.load()["repos"][r.family_id]
+    assert fam["search"]["tuned"]["previous"] == {"bm25": True,
+                                                  "bm25_weight": 1.0}
+
+
+def test_reset_search_settings(tmp_path):
+    repo = make_repo(tmp_path)
+    r = registry.enable(repo)
+    before = paths.registry_path().read_bytes()
+    assert registry.reset_search_settings(repo) is None
+    assert paths.registry_path().read_bytes() == before
+    registry.set_search_settings(repo, True, 2.0, {"at": "t"})
+    assert registry.reset_search_settings(repo) == {
+        "bm25": True, "bm25_weight": 2.0, "restored": False,
+        "readable": True}
+    fam = registry.load()["repos"][r.family_id]
+    assert "search" not in fam and fam["bm25"] is False
+    # saved values that cannot be read: `bm25` stays, `search` goes
+    reg = registry.load()
+    reg["repos"][r.family_id].update(bm25=True, search={
+        "bm25_weight": 10 ** 400, "tuned": {"previous": "zq"}})
+    registry.save(reg)
+    assert registry.reset_search_settings(repo) == {
+        "bm25": True, "bm25_weight": 1.0, "restored": True,
+        "readable": False}
+    assert "search" not in registry.load()["repos"][r.family_id]
+    with pytest.raises(registry.NotEnabledError):
+        registry.reset_search_settings(make_repo(tmp_path, name="plain"))
+
+
+def test_worktree_paths_lists_the_registered_worktrees_that_exist(tmp_path):
+    repo = make_repo(tmp_path)
+    r = registry.enable(repo)
+    wt = tmp_path / "wt"
+    _git("worktree", "add", str(wt), "-b", "feat", cwd=repo)
+    registry.register_worktree(wt)
+    assert registry.worktree_paths(r.family_id) == [
+        str(repoident.repo_root(repo)), str(repoident.repo_root(wt))]
+    import shutil
+    shutil.rmtree(wt)
+    assert registry.worktree_paths(r.family_id) == [
+        str(repoident.repo_root(repo))]
+    assert registry.worktree_paths("f" * 16) == []
+    reg = registry.load()
+    reg["repos"][r.family_id]["worktrees"] = "zq"
+    registry.save(reg)
+    assert registry.worktree_paths(r.family_id) == []
