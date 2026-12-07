@@ -1,10 +1,12 @@
 """Root-parameterized index + search. Heavy imports allowed here."""
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import chromadb
@@ -20,6 +22,15 @@ _DOC_LANGS = frozenset({"restructuredtext", "markdown"})
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via a temp file + os.replace so a concurrent reader (a live
+    search loading bm25_corpus.json) never sees a truncated file, and a crash
+    mid-write can't leave a corrupt/shrunken corpus on disk."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 def _tokenize_for_bm25(text):
@@ -109,21 +120,42 @@ def clone_index(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
+# chromadb keeps one refcounted system per path and creates/releases it
+# without a lock of its own. Serialize every client open and close in this
+# process so a close of one RepoIndex cannot interleave with the open of
+# another on the same path.
+_CHROMA_LOCK = threading.Lock()
+
+
 class RepoIndex:
     def __init__(self, root: Path, index_dir: Path):
         self.root = Path(root).resolve()
         self.index_dir = Path(index_dir)
         self._client = None
+        self._client_lock = threading.Lock()
+        self._users = 0            # index/search/count calls in flight
+        self._retired = False      # close() was called; see close()
         self._bm25 = None          # (BM25Okapi, id_list) or None
         self._bm25_loaded = False
         self._bm25_lock = threading.Lock()
 
     # -- plumbing -------------------------------------------------------
     def _chroma(self):
-        if self._client is None:
-            self.index_dir.mkdir(parents=True, exist_ok=True)
-            self._client = chromadb.PersistentClient(path=str(self.index_dir))
-        return self._client
+        # Locked: a search thread (count) and the index worker reach here
+        # together on a fresh index, and two PersistentClients built at once
+        # for one path made the first real index fail with
+        # KeyError(<index path>).
+        with self._client_lock:
+            if self._client is None:
+                self.index_dir.mkdir(parents=True, exist_ok=True)
+                with _CHROMA_LOCK:
+                    self._client = chromadb.PersistentClient(
+                        path=str(self.index_dir))
+            return self._client
+
+    def is_closed(self) -> bool:
+        with self._client_lock:
+            return self._client is None
 
     def invalidate_caches(self):
         with self._bm25_lock:   # same lock as _load_bm25: no torn interleave
@@ -131,8 +163,54 @@ class RepoIndex:
             self._bm25_loaded = False
 
     def close(self):
-        self._client = None
+        # Really close chromadb, not just drop the reference: it caches one
+        # system per path, so after `disable --purge` deletes the index dir a
+        # re-enable in the same daemon would keep serving the deleted files
+        # through open handles and never write the new index to disk.
+        #
+        # Deferred while an index or search is in flight: the daemon closes a
+        # RepoIndex as soon as its last session pid is gone (always the case
+        # after a bare `code-search enable`), and that must not pull chromadb
+        # out from under the first index job still running on it.
+        #
+        # Sticky: once closed, the daemon has dropped this object, but a job
+        # or search that already holds it may still open it again. Every such
+        # use then closes on its way out, or the client (and chromadb's
+        # refcount for the path) would leak and the next purge would not be
+        # real.
+        with self._client_lock:
+            self._retired = True
+            if self._users:
+                client = None
+            else:
+                client, self._client = self._client, None
+        self._close_client(client)
         self.invalidate_caches()
+
+    @staticmethod
+    def _close_client(client):
+        if client is None:
+            return
+        try:
+            with _CHROMA_LOCK:
+                client.close()
+        except Exception as e:
+            print(f"[repo-index] close failed: {type(e).__name__}: {e}",
+                  flush=True)
+
+    @contextmanager
+    def _in_use(self):
+        with self._client_lock:
+            self._users += 1
+        try:
+            yield
+        finally:
+            client = None
+            with self._client_lock:
+                self._users -= 1
+                if self._users == 0 and self._retired:
+                    client, self._client = self._client, None
+            self._close_client(client)
 
     def _git_files(self) -> list[str]:
         """Return tracked files plus untracked non-ignored files."""
@@ -160,6 +238,10 @@ class RepoIndex:
 
     # -- index ----------------------------------------------------------
     def index(self, use_bm25: bool = False) -> dict:
+        with self._in_use():
+            return self._index(use_bm25)
+
+    def _index(self, use_bm25: bool) -> dict:
         client = self._chroma()
 
         tracked_files = self._git_files()
@@ -173,8 +255,8 @@ class RepoIndex:
         # Write model name and language counts so search() can load the same
         # embedding function and apply the correct language filter.
         self.index_dir.mkdir(parents=True, exist_ok=True)
-        (self.index_dir / "model.txt").write_text(model_name)
-        (self.index_dir / "langs.json").write_text(json.dumps(dict(lang_counts)))
+        _atomic_write(self.index_dir / "model.txt", model_name)
+        _atomic_write(self.index_dir / "langs.json", json.dumps(dict(lang_counts)))
 
         emb_fn = self._emb_fn()
 
@@ -257,7 +339,7 @@ class RepoIndex:
         _batch_upsert(collection, docs_to_upsert, metas_to_upsert, ids_to_upsert, embeddings)
         _batch_delete(collection, to_delete)
 
-        (self.index_dir / "langs.json").write_text(json.dumps(dict(lang_counts)))
+        _atomic_write(self.index_dir / "langs.json", json.dumps(dict(lang_counts)))
 
         if use_bm25:
             # Update BM25 corpus (incremental: load existing, remove deleted, add/update upserted)
@@ -287,7 +369,7 @@ class RepoIndex:
                     _off += _page
                 print()
 
-            bm25_corpus_path.write_text(json.dumps(bm25_corpus))
+            _atomic_write(bm25_corpus_path, json.dumps(bm25_corpus))
             bm25_msg = f" | BM25 corpus: {len(bm25_corpus):,} chunks"
         else:
             bm25_msg = " | BM25: disabled"
@@ -309,10 +391,11 @@ class RepoIndex:
     def count(self) -> int:
         if not self.index_dir.exists():
             return 0   # never materialize the index dir on a read path
-        try:
-            return self._chroma().get_collection(COLLECTION_NAME).count()
-        except Exception:
-            return 0
+        with self._in_use():
+            try:
+                return self._chroma().get_collection(COLLECTION_NAME).count()
+            except Exception:
+                return 0
 
     # -- search ---------------------------------------------------------
     def _load_bm25(self):
@@ -337,6 +420,10 @@ class RepoIndex:
         return self._bm25
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False):
+        with self._in_use():
+            return self._search(query, n_results, all_files, use_bm25)
+
+    def _search(self, query, n_results, all_files, use_bm25):
         client = self._chroma()
         try:
             collection = client.get_collection(name=COLLECTION_NAME)
