@@ -134,9 +134,23 @@ Phase A: land and harden
 - [x] 3. Merge PR #27 into `main` (`0777ad0`). `pytest tests/`: 167 passed. The dev `.venv`
   had drifted to tree-sitter 0.25.2 (11 chunker tests failed); restored the 0.21.3 pin
   with the user's OK.
-- [ ] 4. Local-only guarantee (parallel with 5, 6, 7)
-- [ ] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel)
-- [ ] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel)
+- [x] 4. Local-only guarantee (parallel with 5, 6, 7). PR #50. Review found the model's own
+  loader fetched weights from `main`, not the pin: now loads from the pinned local snapshot
+  (`engine/offline.py`), offline once cached, no HF token sent at all, `huggingface_hub`
+  pinned. Blocked-network test passes locally and in CI on both OSes (fails, not skips,
+  under `CODE_SEARCH_REQUIRE_MODEL=1`). Limit: the tripwire sees Python-level sockets only.
+  An `HF_TOKEN` in this machine's shell env was being sent to the Hub before this change.
+- [x] 5. CI on ubuntu and macos, plus `code-search doctor` (parallel). PR #49, CI green on
+  `ubuntu-latest` and `macos-15` (`macos-14` is no longer offered): 264 passed, 0 skipped,
+  real install every run, stdlib side also checked under Python 3.9 (stock macOS python3).
+  Found and fixed: session hooks did not run at all under macOS bash 3.2; hooks were in
+  shell form, so under dash the watch was registered to a short-lived pid and pruned within
+  60 s (now exec form); CLI and hooks could not import on Python 3.9. MPS is unverified
+  (the macOS runner loads on cpu).
+- [x] 6. Restore AMD GPU on WSL2, fix stale README model claims (parallel). PR #48: setup
+  installs `torch==2.11.0+rocm7.2` when `/dev/dxg` exists and `rocminfo` lists a gfx device.
+  `code-search doctor` on this machine: `compute device cuda:0 (AMD Radeon RX 7900 XT)`.
+  First index of this repo: 15 s (167 s on CPU). README model and GPU sections corrected.
 - [x] 7. Housekeeping: issue #28, close fixed issues, delete merged branches (parallel).
   PR #47 fixes #28 (review added: directory moved out of the repo was dropped on inotify,
   symlink resolved to its target). Closed after verifying on `main`: #38, #40, #33, #35,
