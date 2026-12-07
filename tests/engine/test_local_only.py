@@ -538,7 +538,7 @@ def test_insights_with_network_blocked(tripwire, tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("argv, sessions, rc", [
     (["tune"], 2, 0), (["tune", "--apply"], 2, 0), (["tune", "--reset"], 2, 0),
-    (["tune"], 12, 1), (["tune", "--apply"], 12, 1)])
+    (["tune"], 22, 1), (["tune", "--apply"], 22, 1)])
 def test_tune_with_network_blocked(tripwire, tmp_path, monkeypatch, argv,
                                    sessions, rc):
     """`tune` reads the local log. Short of data it says so; with enough
@@ -573,7 +573,7 @@ def test_tune_with_network_blocked(tripwire, tmp_path, monkeypatch, argv,
     if argv[-1] == "--reset":
         assert "nothing to reset" in r.stdout
     elif rc == 0:
-        assert "not enough data: 10 of 50 queries, 2 of 10 sessions" \
+        assert "not enough data: 10 of 50 queries, 2 of 20 sessions" \
             in r.stdout and r.stderr == ""
     else:
         assert r.stdout == "" and r.stderr.startswith(

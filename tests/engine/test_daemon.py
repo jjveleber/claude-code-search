@@ -1511,7 +1511,7 @@ class _TargetRI:
         return 7
 
     def search(self, query, n_results=5, all_files=False, use_bm25=False,
-               trace=None, replay_bm25=False):
+               trace=None, replay_bm25=False, bm25_weight=1.0):
         self.queries.append(query)
         trace.update(candidates=[{
             "rank": 1, "path": "target.py" if query == "beta" else "no.py",
