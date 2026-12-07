@@ -327,7 +327,7 @@ stored as given, truncated to 1,000 characters.
 |---|---|---|
 | `search_id` | string | 32 hex |
 | `status` | string | `ok`: at least one result. `no_results`: the search ran and returned nothing (the CLI exits 2). `empty`: the index has no chunks. `index_error`: index or model failure. `warming` responses are not logged (the client polls them every 2 s). For every status except `ok`, `candidates` is `[]` and `result_count` is 0. |
-| `query` | string | As received |
+| `query` | string | As received, with any whitespace-separated term that starts with `/`, `~` or `..` replaced by `<abs>`. The hook applies the same replacement to the `pattern` of a `code-search search` segment, so the two still compare equal. The search itself runs on the query as received. |
 | `settings.n_results` | int | Chunks requested |
 | `settings.all_files` | bool | `--all` |
 | `settings.use_bm25` | bool | BM25 requested (flag or, after step 11, repo setting) |
@@ -706,11 +706,16 @@ Everything is under `~/.code-search` (or `CODE_SEARCH_HOME`). Nothing is sent an
 output, grep results); `tool_input.content`, `old_string`, `new_string`; chunk text; the
 transcript or its path; hostname; raw Bash commands; arguments of Bash commands other than
 search queries, grep or find patterns and in-repo paths; any path-valued field outside the
-repo root; pattern strings that start with an absolute or home path outside the repo.
+repo root; pattern strings that start with an absolute or home path outside the repo, or
+that are a `..` path leading out of it; any whitespace-separated term of a search query that
+starts with `/`, `~` or `..` (stored as `<abs>`, in `query` and in a search segment
+`pattern` alike).
 
-**Not guaranteed, stated plainly:** search queries and grep, glob and find patterns are
-stored as Claude wrote them. If Claude searches or greps for a secret, or writes a home
-directory path in the middle of a regex, that string is in the log. The exposure is the same
+**Not guaranteed, stated plainly:** apart from the `<abs>` replacement above, search
+queries and grep, glob and find patterns are stored as Claude wrote them. If Claude searches
+or greps for a secret, or writes a home directory path in the middle of a regex or of a
+query term (`x=/home/a/b`), that string is in the log. The replacement also hits ordinary
+query terms such as `/api/users`: such a stored query is not what was searched (see 5.2). The exposure is the same
 as shell history: files are 0600 under 0700 directories and never leave the machine. The
 transient session state file (2.3) holds absolute paths and is never read by reports.
 
@@ -1035,7 +1040,10 @@ of 2.7 and 2.8:
    path}. Otherwise `T` = the paths credited to the search. Searches with empty `T` are
    dropped.
 3. Drop the search if no path in `T` exists in the working tree now. Report how many.
-4. De-duplicate on (`norm(query)`, `all_files`, `T`), keeping the episode id of the first.
+4. Exclude the search if its stored `query` contains `<abs>`: a term was replaced at capture
+   time (2.6), so the stored text is not the query that ran and must not be replayed. The
+   number is printed as "excluded".
+5. De-duplicate on (`norm(query)`, `all_files`, `T`), keeping the episode id of the first.
 
 Each remaining **item** is `(query, all_files, T, episode)`. Known bias, printed in the
 output: targets that came from hits were found with the current settings, so the benchmark
@@ -1081,7 +1089,7 @@ waits for warm-up like `search` does. Without `--apply` it changes nothing: no r
 write, no index write, no usage-log write. Same error path as `insights` (4.1).
 
 ```
-code-search tune: 84 queries from 19 sessions (6 dropped: target no longer exists)
+code-search tune: 84 queries from 19 sessions (6 dropped: target no longer exists; 2 excluded: query holds <abs>)
 note: this benchmark is built from past results and favours the current settings
 
   setting                    MRR    hit@5   top1

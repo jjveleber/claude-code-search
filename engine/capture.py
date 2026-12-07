@@ -47,7 +47,9 @@ RG_VALUE_FLAGS = {"-j", "-E", "-M", "-d", "-T", "-r", "--type-not", "--iglob",
                   "--max-filesize", "--type-add", "--pre", "--pre-glob",
                   "--engine", "--color", "--colors", "--ignore-file",
                   "--context-separator"}
-AG_VALUE_FLAGS = {"-G", "--ignore", "--ignore-dir", "--depth"}
+# ag and ack: -t and -f take no value there
+AG_VALUE_FLAGS = (GREP_VALUE_FLAGS - {"-t", "-f"}) | {
+    "-G", "--ignore", "--ignore-dir", "--depth"}
 FD_VALUE_FLAGS = {"-e", "--extension", "-t", "--type", "-d", "--max-depth",
                   "--min-depth", "--exact-depth", "-E", "--exclude", "-c",
                   "--color", "-j", "--threads", "-S", "--size", "-o",
@@ -294,8 +296,10 @@ def _pattern(tok, root):
 
 def _flag_args(rest, value_flags, pattern_flags=()):
     """Split the words after a command into (pattern given by a flag,
-    positional words). The value of a value flag is dropped. In a cluster of
-    short flags ("-rnA") only the last letter can take the next word."""
+    positional words). The value of a value flag is dropped. A cluster of
+    short flags ("-rnA", "-tpy", "-efoo") is read left to right: the first
+    letter that takes a value takes the rest of the word when there is one,
+    and the next word otherwise."""
     flag_pattern = None
     positional = []
     take = None
@@ -323,11 +327,19 @@ def _flag_args(rest, value_flags, pattern_flags=()):
         elif tok in value_flags:
             take = "skip"
         else:
-            last = "-" + tok[-1]
-            if last in pattern_flags:
-                take = "pattern"
-            elif last in value_flags:
-                take = "skip"
+            for i in range(1, len(tok)):
+                flag = "-" + tok[i]
+                attached = tok[i + 1:]
+                if flag in pattern_flags:
+                    if attached:
+                        flag_pattern = attached
+                    else:
+                        take = "pattern"
+                    break
+                if flag in value_flags:
+                    if not attached:
+                        take = "skip"
+                    break
     return flag_pattern, positional
 
 
@@ -343,13 +355,16 @@ def _segment(words, piped, cwd, root):
     if w1 == "code-search" and w2 == "search":
         terms = []
         skip = False
+        only_terms = False     # after "--" every word is part of the query
         for tok in words[2:]:
             if skip:
                 skip = False
+            elif only_terms or not tok.startswith("-"):
+                terms.append(tok)
+            elif tok == "--":
+                only_terms = True
             elif tok == "--top":
                 skip = True
-            elif not tok.startswith("-"):
-                terms.append(tok)
         pattern = None
         if terms and not any("$" in t for t in terms):
             # the same rule the daemon applies to the query it logs
@@ -367,7 +382,7 @@ def _segment(words, piped, cwd, root):
         if w1 == "rg":
             value_flags = GREP_VALUE_FLAGS | RG_VALUE_FLAGS
         elif w1 in ("ag", "ack"):
-            value_flags = GREP_VALUE_FLAGS | AG_VALUE_FLAGS
+            value_flags = AG_VALUE_FLAGS
         else:
             value_flags = GREP_VALUE_FLAGS | GNU_GREP_VALUE_FLAGS
         pattern, cands = _flag_args(rest, value_flags, ("-e", "--regexp"))
@@ -423,7 +438,9 @@ def _segment(words, piped, cwd, root):
 def _strip_comments(command):
     """The command without what the shell drops before it runs anything:
     "#" comments (up to, not including, the newline), the file descriptor
-    number in front of a redirect ("2>"), and backslash-newline.
+    number in front of a redirect ("2>"), and backslash-newline. Returns None
+    for a command with an ANSI-C or locale string ($'..' or $".." outside
+    quotes): the tokenizer does not read those the way bash does.
 
     Done here, with the shell's quoting rules, and not left to shlex: its own
     comment handling swallows the newline, so the next line would join this
@@ -450,6 +467,8 @@ def _strip_comments(command):
             out.append(c)
             i += 1
         elif c in "'\"":
+            if out and out[-1] == "$":     # not an escaped "$"
+                return None
             quote = c
             word_start = False
             out.append(c)
@@ -479,7 +498,10 @@ def bash_segments(command, cwd, root):
     stored: only what the segment rules of the design keep."""
     if not isinstance(command, str):
         return "other", []
-    if any(mark in command for mark in ("$(", "`", "<<", "$'", '$"')):
+    stripped = None
+    if not any(mark in command for mark in ("$(", "`", "<<")):
+        stripped = _strip_comments(command)
+    if stripped is None:
         # command substitution, heredoc, ANSI-C or locale string: the
         # tokenizer below does not read these the way bash does, so no
         # segment text is trusted
@@ -494,7 +516,7 @@ def bash_segments(command, cwd, root):
         # A newline ends a command like ";" does, so it is tokenized as
         # punctuation, not as whitespace: the next line never becomes
         # arguments of this one.
-        lex = shlex.shlex(_strip_comments(command), posix=True,
+        lex = shlex.shlex(stripped, posix=True,
                           punctuation_chars=_PUNCT)
         lex.whitespace = " \t\r"
         lex.whitespace_split = True

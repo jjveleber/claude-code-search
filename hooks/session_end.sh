@@ -2,7 +2,10 @@
 # SessionEnd: best-effort unwatch. Daemon pid-pruning is the backstop.
 set -uo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+# The user's own PYTHONPATH is not passed on: an empty or relative entry in
+# it would put the working directory (their project) on sys.path. This side
+# is stdlib-only and needs nothing from it.
+export PYTHONPATH="$PLUGIN_ROOT"
 
 # $PPID = the long-lived Claude process that launched this hook (matches the
 # pid session_start.sh registered the watch under). python's own

@@ -2,7 +2,10 @@
 # SessionStart: gate on registry, ensure daemon+watch, inject Precision Protocol.
 set -uo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+# The user's own PYTHONPATH is not passed on: an empty or relative entry in
+# it would put the working directory (their project) on sys.path. This side
+# is stdlib-only and needs nothing from it.
+export PYTHONPATH="$PLUGIN_ROOT"
 
 # $PPID here is THIS script's parent — the long-lived Claude process that
 # launched the hook. We must NOT use python's own os.getppid() below: since
