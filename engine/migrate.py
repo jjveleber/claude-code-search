@@ -1,5 +1,7 @@
 """Old per-repo install cleanup. Stdlib only. Venvs are deleted
 (reproducible); every other removal is a move to trash."""
+from __future__ import annotations
+
 import json
 import os
 import re

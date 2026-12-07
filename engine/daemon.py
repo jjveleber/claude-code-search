@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from engine import paths, registry, repoident
+from engine import offline, paths, registry, repoident
 from engine.repo_index import RepoIndex, clone_index, IndexMissingError
 from engine.watcher import IndexQueue, RepoWatch
 
@@ -316,10 +316,13 @@ class Daemon:
             # the contradictory "not enabled"; the count==0 path below queues
             # its first index.
             r = registry.register_worktree(root)
+        # Read the last load failure BEFORE asking for a retry: the retry
+        # clears model_error, and a search that only ever saw the cleared
+        # state would answer "warming" forever after a failed load.
+        with self.lock:
+            err = self.model_error
         self._ensure_model_async()
         if not self.model_ready.is_set():
-            with self.lock:
-                err = self.model_error
             if err is not None:
                 # Model load failed (e.g. offline first download): don't leave
                 # the user polling "warming" to a dead-end timeout.
@@ -354,7 +357,8 @@ class Daemon:
                 use_bm25=req.get("use_bm25", False))
         except IndexMissingError:
             return {"ok": False, "status": "warming"}
-        self._log_search(r.repo_id, req, results, time.time() - t0)
+        if not req.get("no_log"):   # `doctor` keeps its probe out of the log
+            self._log_search(r.repo_id, req, results, time.time() - t0)
         resp = {"ok": True, "results": results}
         err = self.queue.failed(r.repo_id)
         if err:
@@ -392,6 +396,13 @@ class Daemon:
             else:
                 model = {"state": "loading" if self.model_loading
                          else "not_loaded"}
+        # The cache as THIS process sees it: a daemon keeps the environment
+        # of the session that spawned it, which can differ from the CLI's.
+        name = offline.DEFAULT_MODEL
+        model.update(model=name, revision=offline.MODEL_REVISIONS[name],
+                     hub_cache=str(offline.hub_cache_dir()),
+                     cached=offline.is_cached(),
+                     offline=os.environ.get("HF_HUB_OFFLINE") == "1")
         return {"ok": True, "pid": os.getpid(), "watched": watched,
                 "uptime_s": int(time.time() - self.started),
                 "queue_pending": self.queue.pending(),

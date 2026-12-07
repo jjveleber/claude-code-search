@@ -1,6 +1,8 @@
 """Local-only guard for the embedding model. Stdlib only: apply() must run
 before huggingface_hub is imported, which reads these variables once, at
 import."""
+from __future__ import annotations
+
 import os
 from pathlib import Path
 

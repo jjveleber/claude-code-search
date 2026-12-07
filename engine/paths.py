@@ -1,4 +1,6 @@
 """Central data-dir layout. Stdlib only — imported by hooks without the venv."""
+from __future__ import annotations
+
 import os
 from pathlib import Path
 

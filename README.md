@@ -5,6 +5,8 @@ Semantic code search for Claude Code. Install once as a plugin — Claude can th
 ## Prerequisites
 
 - Python 3.10, 3.11 or 3.12 on `PATH` (for example `python3.12`). `code-search setup` builds the venv with the running `python3` if it is in that range, otherwise with the newest `python3.12`, `python3.11` or `python3.10` it finds. Python 3.13 and newer are not supported yet (a dependency has no wheels for them).
+- The `code-search` command and the session hooks themselves run under the plain `python3` on `PATH`, which may be older: Python 3.9 (the stock macOS `python3`) is enough for them.
+- A Claude Code version that supports exec-form hooks (a hook entry with an `args` array, which this plugin's `hooks/hooks.json` uses). Checked on Claude Code 2.1.337.
 - A git repository (the indexer uses `git ls-files`)
 
 ## Install
@@ -84,7 +86,9 @@ A `SessionStart` hook handles the rest automatically: it registers/watches the c
 
 Then pass `--bm25` at query time to use Reciprocal Rank Fusion to merge semantic and keyword results.
 
-**Health check.** `code-search doctor` reports pass or fail for each component: the venv, the model cache, the compute device the model actually loaded on, the daemon, the file watcher, and a test search (the last two only inside an enabled repo). `code-search doctor --json` prints the same report with full detail. It exits non-zero when a component fails. The report is printed locally and sent nowhere.
+**Health check.** `code-search doctor` reports pass, fail or skip for each component as it is checked: the registry, the venv, the daemon, the compute device the model actually loaded on, the model cache (the pinned snapshot, as the daemon sees it), the file watcher, and a test search (the last two only inside an enabled repo). `code-search doctor --json` prints the same report with full detail. It exits non-zero when a component fails. The report is printed locally and sent nowhere.
+
+Doctor is not read-only. It starts the daemon if it is not running, and it loads the model into the daemon, which on a machine that has never loaded it means the one-time model download. Inside an enabled repo it also registers a temporary watch (which queues a catch-up index) and removes it before exiting. The test search is not written to the search usage log. A run can take a few minutes when the model has to load or download.
 
 ## Data
 
