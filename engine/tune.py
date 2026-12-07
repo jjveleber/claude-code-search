@@ -283,12 +283,12 @@ def _counts(key, bench):
 def render(bench, result) -> str:
     """The proposal: counts, the two notes, one row per setting."""
     lines = [_counts("head", bench), _T["bias"], _T["today"], "",
-             "  %-27s%-7s%-8s%s" % _T["columns"]]
+             "  %-31s%-7s%-8s%s" % _T["columns"]]
     for r in result["rows"]:
         name = _T["on"].format(w=_w(r["weight"])) if r["bm25"] else _T["off"]
         if r["current"]:
             name += _T["current"]
-        line = "  %-27s%-7s%-8s%s" % (name, "%.2f" % r["mrr"],
+        line = "  %-31s%-7s%-8s%s" % (name, "%.2f" % r["mrr"],
                                       "%.2f" % r["hit"], "%.2f" % r["top1"])
         if r is result["winner"]:
             line += _T["winner"].format(gain="%+.2f" % r["gain"],

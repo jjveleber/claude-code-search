@@ -438,11 +438,11 @@ code-search tune: 60 queries from 12 sessions (0 dropped: target no longer exist
 note: this benchmark is built from past results and favours the current settings
 note: every setting was replayed against the index as it is today, not as it was when each search ran; files changed since then can move every row
 
-  setting                    MRR    hit@5   top1
-  bm25 off (current)         0.33   1.00    0.00
-  bm25 on, weight 0.5        1.00   1.00    1.00
-  bm25 on, weight 1.0        1.00   1.00    1.00   <- winner (+0.67 MRR, 95% CI +0.67 to +0.67)
-  bm25 on, weight 2.0        1.00   1.00    1.00
+  setting                        MRR    hit@5   top1
+  bm25 off (current)             0.33   1.00    0.00
+  bm25 on, weight 0.5            1.00   1.00    1.00
+  bm25 on, weight 1.0            1.00   1.00    1.00   <- winner (+0.67 MRR, 95% CI +0.67 to +0.67)
+  bm25 on, weight 2.0            1.00   1.00    1.00
   result count: not evaluated
   chunk merging, chunk size: not tunable by replay in this release
 
@@ -482,7 +482,7 @@ def test_no_proposal_when_no_setting_helps(home, capsys, monkeypatch):
         rc, out, err = run(capsys, *argv)
         assert (rc, err) == (0, "")
         assert "winner" not in out and "To adopt" not in out
-        assert "  bm25 off (current)         0.50   1.00    0.00\n" in out
+        assert "  bm25 off (current)             0.50   1.00    0.00\n" in out
         assert "  result count: not evaluated\n" in out
         assert out.endswith(
             "not enough evidence: no setting beats the current one by "
@@ -500,7 +500,7 @@ def test_bm25_unavailable_is_printed_and_nothing_is_applied(
     before = tree()
     rc, out, err = run(capsys, "--apply")
     assert (rc, err) == (0, "")
-    assert "  bm25 off (current)         0.33   1.00    0.00\n" in out
+    assert "  bm25 off (current)             0.33   1.00    0.00\n" in out
     assert "bm25 on, weight" not in out
     assert "  bm25 on: not evaluated (bm25 replay unavailable: the index " \
            "is too large to replay without a stored corpus)\n" in out
@@ -661,7 +661,7 @@ def test_reset_keeps_bm25_of_a_repo_enabled_with_bm25(home, capsys,
     rc, out, _ = run(capsys, "--apply")
     assert rc == 0
     assert "  bm25 on, weight 1.0 (current)" in out
-    assert "  bm25 off                   1.00   1.00    1.00   <- winner" \
+    assert "  bm25 off                       1.00   1.00    1.00   <- winner" \
         in out
     assert "applied: bm25 on -> off, weight 1.0 -> 1.0; previous" in out
     assert family(home)["bm25"] is False and queued == []
